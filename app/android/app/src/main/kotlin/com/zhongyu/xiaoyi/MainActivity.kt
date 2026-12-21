@@ -39,6 +39,7 @@ class MainActivity : FlutterActivity() {
     }
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        ConversationCleanupJob.schedule(this)
         if(savedInstanceState==null) handleEntry(intent)
     }
     override fun onNewIntent(intent: Intent) {

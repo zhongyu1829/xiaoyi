@@ -6,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xiaoyi/assistant.dart';
 import 'package:xiaoyi/cloud.dart';
+import 'package:xiaoyi/conversations.dart';
 import 'package:xiaoyi/device.dart';
 import 'package:xiaoyi/iat.dart';
 import 'package:xiaoyi/main.dart';
@@ -67,6 +68,15 @@ void main() {
     await dir.delete(recursive: true);
   });
   Future<void> flush() => Future<void>.delayed(Duration.zero);
+  Future<void> settleDatabase(WidgetTester tester) async {
+    // Give pending SQLite calls time in the real event loop between frames.
+    for (int i = 0; i < 4; i++) {
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.runAsync(flush);
+    }
+    await tester.pumpAndSettle();
+  }
+
   test(
     'dual engine submits only the final transcript, privacy beats system and cloud',
     () async {
@@ -354,6 +364,21 @@ void main() {
       expect(find.text('结束找物'), findsNothing);
       expect(find.textContaining('蓝盒子'), findsNothing);
       expect(db.revision, revision);
+      await settleDatabase(tester);
+      await tester.runAsync(() async {
+        final session = (await db.conversations.sessions()).single;
+        final recorded = await db.conversations.messages(session.session);
+        expect(recorded.map((e) => e.kind), [
+          ChatInput.photo,
+          ChatInput.voice,
+          ChatInput.voice,
+        ]);
+        expect(recorded.first.photos, isEmpty);
+        expect(recorded.first.question, isEmpty);
+        expect(recorded[1].answer, contains('2. 白色转接头'));
+        expect(recorded.last.photos, [second]);
+        expect(recorded.last.answer, contains('蓝盒子'));
+      });
       expect(tester.takeException(), isNull);
     },
   );
@@ -494,6 +519,118 @@ void main() {
       expect(find.text('今日 1 / 500 次'), findsOneWidget);
       expect(find.text('已发 1.32 秒'), findsOneWidget);
       expect(find.textContaining(stamp(bj).substring(5)), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'chat history groups input types, never resumes an old conversation and supports deletion',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 680);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(Xiaoyi(db, Cloud(db)));
+      await tester.pumpAndSettle();
+      final home = tester.state<HomeState>(find.byType(Home));
+      home.voice.single();
+      await tester.pumpAndSettle();
+      hearing.complete('我的耳机在哪里？');
+      await tester.pumpAndSettle();
+      speaking.complete(true);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '你好');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('打字'));
+      await tester.pumpAndSettle();
+      expect(find.text('你好'), findsNothing);
+      expect(home.assistant.current, isNull);
+      await tester.enterText(find.byType(TextField), '谢谢');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('对话记录'));
+      await settleDatabase(tester);
+      expect(find.text('2 轮'), findsOneWidget);
+      expect(find.text('1 轮'), findsOneWidget);
+      expect(find.text('我的耳机在哪里？'), findsOneWidget);
+      await tester.enterText(find.byType(TextField), '找到相关');
+      await tester.pump(const Duration(milliseconds: 240));
+      await settleDatabase(tester);
+      expect(find.text('谢谢'), findsNothing);
+      await tester.tap(find.text('我的耳机在哪里？'));
+      await settleDatabase(tester);
+      expect(find.text('对话详情'), findsOneWidget);
+      expect(find.textContaining('语音转写'), findsOneWidget);
+      expect(find.text('你好'), findsOneWidget);
+      expect(calls.where((c) => c == 'listen'), hasLength(1));
+      expect(home.turns, isEmpty);
+      await tester.tap(find.byTooltip('删除这段对话'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(find.text('你好'), findsOneWidget);
+      await tester.tap(find.byTooltip('删除这段对话'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('删除'));
+      await settleDatabase(tester);
+      expect(find.text('没有找到相关对话'), findsOneWidget);
+      await tester.tap(find.byTooltip('清除搜索'));
+      await tester.pump(const Duration(milliseconds: 230));
+      await settleDatabase(tester);
+      expect(find.text('谢谢'), findsOneWidget);
+      await tester.tap(find.text('清空'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('全部清空'));
+      await settleDatabase(tester);
+      expect(find.text('还没有对话记录'), findsOneWidget);
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(db.revision, 0);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'privacy, local-only and private lookup responses are not logged',
+    (tester) async {
+      await tester.runAsync(() async {
+        await db.save([
+          Memory(
+            name: '证件',
+            item: true,
+            private: true,
+            place: '抽屉',
+            raw: '',
+            created: DateTime.now(),
+          ),
+        ]);
+        await db.setOption('privacy', '1');
+      });
+      await tester.pumpWidget(Xiaoyi(db, Cloud(db)));
+      await tester.pumpAndSettle();
+      final home = tester.state<HomeState>(find.byType(Home));
+      await tester.runAsync(() async {
+        await home.submit('你好');
+        await db.setOption('privacy', '0');
+        home.go(0);
+        await home.submit('秘密在哪里？', private: true);
+        await home.submit('我的证件在哪里？');
+        home.go(0);
+        expect(await db.conversations.sessions(), isEmpty);
+        await home.submit('耳机在哪里？');
+        home.go(0);
+        final session = (await db.conversations.sessions()).single;
+        expect(session.kind, ChatInput.text);
+        expect(session.question, '耳机在哪里？');
+        expect(session.count, 1);
+      });
+      await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
     },
   );

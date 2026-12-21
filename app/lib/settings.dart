@@ -583,7 +583,7 @@ class _SettingsState extends State<Settings> {
                     home.redraw();
                   }
                 },
-                note: '只用内置听写和本机回答，暂停讯飞、系统识别和联网 AI。',
+                note: '只用内置听写和本机回答，暂停讯飞、系统识别和联网 AI，不保留新对话。',
               ),
               toggle(
                 Icons.volume_up_outlined,
@@ -720,6 +720,13 @@ class _SettingsState extends State<Settings> {
         panel(
           Column(
             children: [
+              ListTile(
+                leading: const Icon(Icons.history_rounded),
+                title: const Text('对话记录'),
+                subtitle: const Text('保留 30 天，仅存本机，不随备份导出'),
+                onTap: home.openHistory,
+                trailing: const Icon(Icons.chevron_right),
+              ),
               ListTile(
                 leading: const Icon(Icons.file_upload_outlined),
                 title: const Text('导出加密备份'),

@@ -26,15 +26,20 @@ Future<String> _identify(Cloud cloud, String path) async {
   return label;
 }
 
-Widget _photo(String path, {bool full = false}) => Image.file(
-  File(path),
-  fit: full ? BoxFit.contain : BoxFit.cover,
-  cacheWidth: full ? null : 380,
-  errorBuilder: (_, error, stack) =>
-      const Center(child: Icon(Icons.broken_image_outlined, color: muted)),
-);
+Widget _photo(String path, {bool full = false, bool contain = false}) =>
+    Image.file(
+      File(path),
+      fit: full || contain ? BoxFit.contain : BoxFit.cover,
+      cacheWidth: full ? null : 380,
+      errorBuilder: (_, error, stack) =>
+          const Center(child: Icon(Icons.broken_image_outlined, color: muted)),
+    );
 
-Widget _strip(List<String> paths, {void Function(String)? remove}) => SizedBox(
+Widget _strip(
+  List<String> paths, {
+  void Function(String)? remove,
+  bool contain = false,
+}) => SizedBox(
   height: 166,
   child: ListView.separated(
     scrollDirection: Axis.horizontal,
@@ -67,7 +72,7 @@ Widget _strip(List<String> paths, {void Function(String)? remove}) => SizedBox(
                   ),
                 ),
               ),
-              child: _photo(paths[i]),
+              child: _photo(paths[i], contain: contain),
             ),
           ),
           if (remove != null)

@@ -53,12 +53,67 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
   bool _inCamera = false;
   late final voice = VoiceSession(
     db,
-    (s, valid) => submit(s, valid: valid),
+    (s, valid) => submit(s, valid: valid, kind: ChatInput.voice),
     notice,
   );
   final input = TextEditingController(), search = TextEditingController();
   final keyboard = FocusNode(), searchBox = FocusNode();
   final turns = <_Turn>[];
+  String _session = newId();
+
+  Future<void> openHistory() async {
+    voice.end();
+    FocusScope.of(context).unfocus();
+    await Navigator.of(
+      context,
+    ).push<void>(MaterialPageRoute(builder: (_) => _HistoryPage(this)));
+    if (mounted) _handleEntries();
+  }
+
+  void _append(_Turn turn, ChatInput kind) {
+    turns.add(turn);
+    if (turn.local || db.flag('privacy') || assistant.draft?.local == true) {
+      return;
+    }
+    final reply = turn.reply;
+    final rows = reply.ids.map(db.library.get).whereType<Memory>().toList();
+    if (rows.any(
+      (m) =>
+          m.private || db.library.ancestors(m).any((parent) => parent.private),
+    )) {
+      return;
+    }
+    // Result cards are live. Preserve what was shown, not future item moves.
+    final lines = [
+      reply.text,
+      if (reply.choose)
+        for (int i = 0; i < rows.length; i++)
+          '${i + 1}. ${rows[i].name} · ${db.library.summary(rows[i])}',
+    ];
+    final files = <String>[];
+    if (rows.length == 1) {
+      final row = rows.single;
+      files.addAll(row.photos);
+      final best = reply.photoMatches?[row.id];
+      if (best != null && files.remove(best)) files.insert(0, best);
+    }
+    // Do not hold up microphone handoff or undo a completed memory if saving
+    // the optional transcript fails. No raw audio or temporary path is stored.
+    unawaited(
+      db.conversations
+          .add(
+            session: _session,
+            kind: kind,
+            question: turn.input,
+            answer: lines.join('\n'),
+            photos: files,
+          )
+          .catchError((Object _) {
+            if (mounted) notice('这轮对话未能存入历史，请检查手机存储空间');
+          }),
+    );
+  }
+
   _Turn? _shown;
   bool get showingResults =>
       _shown != null &&
@@ -163,7 +218,10 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
         setState(_resetChat);
       }
     }
-    if (foreground) _handleEntries();
+    if (foreground) {
+      unawaited(db.pruneConversations());
+      _handleEntries();
+    }
   }
 
   void _handleEntries() {
@@ -209,6 +267,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     assistant.close();
     assistant = _newAssistant();
     turns.clear();
+    _session = newId();
     _shown = null;
     input.clear();
     busy = false;
@@ -281,14 +340,14 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     setState(() {
       page = 0;
       chat = true;
-      turns.add((
+      _append((
         input: '',
         photo: file,
         reply: reply,
         revision: db.revision,
         local: local,
         query: false,
-      ));
+      ), ChatInput.photo);
     });
     unawaited(voice.prompt(reply.text));
   }
@@ -325,14 +384,14 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
         setState(() {
           page = 0;
           chat = true;
-          turns.add((
+          _append((
             input: raw ?? '',
             photo: null,
             reply: reply,
             revision: db.revision,
             local: local,
             query: false,
-          ));
+          ), incoming.isNotEmpty ? ChatInput.photo : ChatInput.text);
         });
       } else {
         message(context, '已保存更改', undo: undoAction());
@@ -378,6 +437,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
   Future<Reply> submit(
     String text, {
     String? chosen,
+    ChatInput kind = ChatInput.text,
     bool? private,
     bool query = false,
     bool saveNote = false,
@@ -449,14 +509,14 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
               local ||
               assistant.current?.private == true ||
               assistant.draft?.local == true;
-          turns.add((
+          _append((
             input: content,
             photo: null,
             reply: reply,
             revision: db.revision,
             local: only,
             query: query,
-          ));
+          ), kind);
           if (reply.itemResult &&
               reply.ids.isNotEmpty &&
               (valid != null ||
@@ -651,6 +711,11 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                 style: TextStyle(fontWeight: FontWeight.w700, fontSize: 23),
               ),
               const Spacer(),
+              TextButton.icon(
+                onPressed: openHistory,
+                icon: const Icon(Icons.history_rounded, size: 22),
+                label: const Text('对话记录'),
+              ),
               IconButton(
                 onPressed: () => go(1, focus: true),
                 tooltip: '搜索',

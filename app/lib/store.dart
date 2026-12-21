@@ -3,13 +3,21 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
+import 'conversations.dart';
 import 'memory.dart';
 
 /// One writer per library. Changes are staged on copies, checked, then committed
 /// together with the position snapshots of all affected descendants.
 class MemoryStore extends ChangeNotifier {
-  MemoryStore._(this._db, this.media, this.library, this._prefs);
+  MemoryStore._(
+    this._db,
+    this.media,
+    this.library,
+    this._prefs,
+    this.conversations,
+  );
   final Database _db;
+  final ConversationStore conversations;
   final Directory media;
   Library library;
   final Map<String, String> _prefs;
@@ -63,14 +71,30 @@ class MemoryStore extends ChangeNotifier {
     lib.validate();
     await media.create(recursive: true);
     final prefs = await db.query('prefs');
+    final history = ConversationStore(
+      factory,
+      p.join(p.dirname(dbPath), 'conversations.db'),
+    );
     final result = MemoryStore._(db, media, lib, {
       for (final r in prefs) r['name'] as String: r['value'] as String,
-    });
+    }, history);
+    await result.pruneConversations();
     await result._cleanPhotos();
     return result;
   }
 
-  Future<void> close() => _db.close();
+  Future<void> pruneConversations() async {
+    try {
+      await conversations.prune();
+    } catch (_) {
+      // A history failure must never block opening the memory library.
+    }
+  }
+
+  Future<void> close() async {
+    await conversations.close();
+    await _db.close();
+  }
 
   Future<int?> beginIatAttempt(
     DateTime at,

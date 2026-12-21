@@ -9,12 +9,14 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 import 'assistant.dart';
 import 'cloud.dart';
+import 'conversations.dart';
 import 'device.dart';
 import 'iat.dart';
 import 'memory.dart';
 import 'store.dart';
 
 part 'home.dart';
+part 'history.dart';
 part 'results.dart';
 part 'records.dart';
 part 'settings.dart';
