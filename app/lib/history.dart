@@ -1,11 +1,53 @@
 part of 'main.dart';
 
-/// Reading a transcript never replays an action, opens the microphone or
-/// puts the previous conversation back into the assistant's context.
+typedef _SavedChat = ({List<ChatEntry> messages, String search});
+
+String _chatQuestion(ChatEntry row) => row.question.isNotEmpty
+    ? row.question
+    : row.kind == ChatInput.photo
+    ? '发了一张照片'
+    : '分享了一条记忆';
+
+extension _ArchivedTurns on HomeState {
+  Widget _exchange(ChatEntry row, Set<String> stored) {
+    final kind = switch (row.kind) {
+      ChatInput.voice => '语音转写',
+      ChatInput.photo => '照片',
+      ChatInput.text => '文字',
+    };
+    final photos = [
+      for (final file in row.photos)
+        if (stored.contains(file)) db.file(file).path,
+    ];
+    return Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 12, bottom: 4),
+          child: Text('${stamp(row.time)}  ·  $kind', style: small),
+        ),
+        _bubble(_chatQuestion(row), true),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(padding: const EdgeInsets.only(top: 13), child: sprout(26)),
+            const SizedBox(width: 6),
+            Flexible(child: _bubble(row.answer, false)),
+          ],
+        ),
+        if (photos.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4, bottom: 8),
+            child: panel(_strip(photos, contain: true)),
+          ),
+      ],
+    );
+  }
+}
+
 class _HistoryPage extends StatefulWidget {
-  const _HistoryPage(this.home, {this.session});
+  const _HistoryPage(this.home, this.search);
   final HomeState home;
-  final String? session;
+  final String search;
 
   @override
   State<_HistoryPage> createState() => _HistoryPageState();
@@ -14,17 +56,16 @@ class _HistoryPage extends StatefulWidget {
 class _HistoryPageState extends State<_HistoryPage>
     with WidgetsBindingObserver {
   ConversationStore get history => widget.home.db.conversations;
-  bool get detail => widget.session != null;
   final _search = TextEditingController();
   Timer? _expiry, _debounce;
   int _request = 0;
   List<ChatEntry>? _rows;
-  Set<String> _storedPhotos = {};
   bool _error = false, _deleting = false;
 
   @override
   void initState() {
     super.initState();
+    _search.text = widget.search;
     WidgetsBinding.instance.addObserver(this);
     _load();
   }
@@ -47,18 +88,8 @@ class _HistoryPageState extends State<_HistoryPage>
     final id = ++_request;
     _expiry?.cancel();
     try {
-      final rows = detail
-          ? await history.messages(widget.session!)
-          : await history.sessions(search: _search.text);
+      final rows = await history.sessions(search: _search.text);
       if (!mounted || id != _request) return;
-      if (detail) {
-        final library = widget.home.db.library;
-        _storedPhotos = {
-          for (final m in library.entries.values)
-            if (!m.private && !library.ancestors(m).any((p) => p.private))
-              ...m.photos,
-        };
-      }
       setState(() {
         _rows = rows;
         _error = false;
@@ -82,20 +113,15 @@ class _HistoryPageState extends State<_HistoryPage>
     if (_deleting) return;
     final yes = await confirm(
       context,
-      detail ? '删除这段对话？' : '清空所有对话记录？',
+      '清空所有对话记录？',
       '删除后无法恢复。已保存的记忆、照片和位置变化都会保留。',
-      detail ? '删除' : '全部清空',
+      '全部清空',
     );
     if (!mounted || !yes) return;
     setState(() => _deleting = true);
     try {
-      if (detail) {
-        await history.deleteSession(widget.session!);
-        if (mounted) Navigator.of(context).pop();
-      } else {
-        await history.clear();
-        if (mounted) await _load();
-      }
+      await history.clear();
+      if (mounted) await _load();
     } catch (_) {
       if (mounted) message(context, '未能删除对话，请重试');
     } finally {
@@ -105,12 +131,21 @@ class _HistoryPageState extends State<_HistoryPage>
 
   Future<void> _open(ChatEntry row) async {
     FocusScope.of(context).unfocus();
-    await Navigator.of(context).push<void>(
-      MaterialPageRoute(
-        builder: (_) => _HistoryPage(widget.home, session: row.session),
-      ),
-    );
-    if (mounted) await _load();
+    if (_deleting) return;
+    try {
+      final messages = await history.messages(row.session);
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      if (messages.isEmpty) {
+        message(context, '这段对话已过期');
+        await _load();
+        return;
+      }
+      Navigator.of(
+        context,
+      ).pop<_SavedChat>((messages: messages, search: _search.text));
+    } catch (_) {
+      if (mounted) message(context, '无法打开对话，请重试');
+    }
   }
 
   void _filter(String text) {
@@ -127,12 +162,6 @@ class _HistoryPageState extends State<_HistoryPage>
     }
     return stamp(time, time: false);
   }
-
-  String _question(ChatEntry row) => row.question.isNotEmpty
-      ? row.question
-      : row.kind == ChatInput.photo
-      ? '发了一张照片'
-      : '分享了一条记忆';
 
   Widget _session(ChatEntry row) {
     final icon = switch (row.kind) {
@@ -163,7 +192,7 @@ class _HistoryPageState extends State<_HistoryPage>
                         children: [
                           Expanded(
                             child: Text(
-                              _question(row),
+                              _chatQuestion(row),
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: const TextStyle(
@@ -202,40 +231,6 @@ class _HistoryPageState extends State<_HistoryPage>
     );
   }
 
-  Widget _exchange(ChatEntry row) {
-    final kind = switch (row.kind) {
-      ChatInput.voice => '语音转写',
-      ChatInput.photo => '照片',
-      ChatInput.text => '文字',
-    };
-    final photos = [
-      for (final file in row.photos)
-        if (_storedPhotos.contains(file)) widget.home.db.file(file).path,
-    ];
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(top: 12, bottom: 4),
-          child: Text('${stamp(row.time)}  ·  $kind', style: small),
-        ),
-        widget.home._bubble(_question(row), true),
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Padding(padding: const EdgeInsets.only(top: 13), child: sprout(26)),
-            const SizedBox(width: 6),
-            Flexible(child: widget.home._bubble(row.answer, false)),
-          ],
-        ),
-        if (photos.isNotEmpty)
-          Padding(
-            padding: const EdgeInsets.only(top: 4, bottom: 8),
-            child: panel(_strip(photos, contain: true)),
-          ),
-      ],
-    );
-  }
-
   Widget _content() {
     final rows = _rows;
     if (_error) {
@@ -256,14 +251,10 @@ class _HistoryPageState extends State<_HistoryPage>
             const Icon(Icons.history_rounded, color: muted, size: 42),
             space,
             Text(
-              detail
-                  ? '这段对话已过期'
-                  : _search.text.trim().isEmpty
-                  ? '还没有对话记录'
-                  : '没有找到相关对话',
+              _search.text.trim().isEmpty ? '还没有对话记录' : '没有找到相关对话',
               style: heavy,
             ),
-            if (!detail && _search.text.trim().isEmpty)
+            if (_search.text.trim().isEmpty)
               const Padding(
                 padding: EdgeInsets.fromLTRB(24, 9, 24, 0),
                 child: Text(
@@ -277,13 +268,12 @@ class _HistoryPageState extends State<_HistoryPage>
       );
     }
     return ListView.builder(
-      key: ValueKey((widget.session, _search.text.trim())),
+      key: ValueKey(_search.text.trim()),
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: const EdgeInsets.fromLTRB(18, 0, 18, 28),
       itemCount: rows.length,
       itemBuilder: (_, i) {
         final row = rows[i];
-        if (detail) return _exchange(row);
         final first =
             i == 0 || !DateUtils.isSameDay(row.time, rows[i - 1].time);
         return Column(
@@ -313,61 +303,48 @@ class _HistoryPageState extends State<_HistoryPage>
         !_error && (_rows?.isNotEmpty ?? false) && _search.text.trim().isEmpty;
     return Scaffold(
       appBar: AppBar(
-        title: Text(detail ? '对话详情' : '对话记录'),
+        title: const Text('对话记录'),
         actions: [
           if (canDelete)
-            if (detail)
-              IconButton(
-                onPressed: _deleting ? null : _remove,
-                tooltip: '删除这段对话',
-                icon: const Icon(Icons.delete_outline),
-              )
-            else
-              TextButton(
-                onPressed: _deleting ? null : _remove,
-                child: const Text('清空'),
-              ),
+            TextButton(
+              onPressed: _deleting ? null : _remove,
+              child: const Text('清空'),
+            ),
         ],
       ),
       body: SafeArea(
         top: false,
         child: Column(
           children: [
-            if (!detail)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(18, 8, 18, 12),
-                child: TextField(
-                  controller: _search,
-                  onChanged: _filter,
-                  decoration: InputDecoration(
-                    hintText: '搜索提问或回答',
-                    isDense: true,
-                    prefixIcon: const Icon(Icons.search_rounded),
-                    suffixIcon: _search.text.isEmpty
-                        ? null
-                        : IconButton(
-                            tooltip: '清除搜索',
-                            icon: const Icon(Icons.close_rounded),
-                            onPressed: () {
-                              _search.clear();
-                              _filter('');
-                            },
-                          ),
-                  ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 8, 18, 12),
+              child: TextField(
+                controller: _search,
+                onChanged: _filter,
+                decoration: InputDecoration(
+                  hintText: '搜索提问或回答',
+                  isDense: true,
+                  prefixIcon: const Icon(Icons.search_rounded),
+                  suffixIcon: _search.text.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: '清除搜索',
+                          icon: const Icon(Icons.close_rounded),
+                          onPressed: () {
+                            _search.clear();
+                            _filter('');
+                          },
+                        ),
                 ),
               ),
+            ),
             Padding(
               padding: inset,
               child: Row(
                 children: [
                   const Icon(Icons.schedule_rounded, size: 16, color: muted),
                   const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      detail ? '当时的问答 · 每轮保留 30 天' : '只保存在本机，30 天后自动清理',
-                      style: small,
-                    ),
-                  ),
+                  Expanded(child: Text('点开可继续对话，每轮在本机保留 30 天', style: small)),
                 ],
               ),
             ),

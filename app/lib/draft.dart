@@ -17,6 +17,7 @@ class ItemDraft {
   final source = <String>[];
   String name = '', place = '', notes = '';
   bool local = false;
+  bool needsPhoto = false;
   _ItemField? _lastField;
   String? _previousName;
   void resetEdit() {

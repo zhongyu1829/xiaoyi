@@ -148,6 +148,15 @@ class MainActivity : FlutterActivity() {
             "loadIat" -> background(reply, "无法读取讯飞密钥") { vault.loadKey("iat") }
             "saveIat" -> background(reply, "无法保存讯飞密钥") { vault.saveKey(call.arguments as String, "iat"); null }
             "saveKey" -> background(reply,"无法保存本机密钥"){vault.saveKey(call.arguments as String);null}
+            "saveServiceKeys" -> background(reply, "未能保存导入的密钥") {
+                val keys = buildMap {
+                    for (slot in listOf("api", "iat")) {
+                        call.argument<String>(slot)?.let { put(slot, it) }
+                    }
+                }
+                vault.saveKeys(keys)
+                null
+            }
             "matchPhotos" -> background(reply, "本机图片比对暂时不可用") {
                 photoMatcher.value.compare(
                     requireNotNull(call.argument<String>("path")),
@@ -168,7 +177,7 @@ class MainActivity : FlutterActivity() {
                     try {preview.readBytes()} finally {preview.delete()}
                 }
             }
-            "export","import" -> {
+            "export","import","pickConfig" -> {
                 if(picker!=null){reply.error("busy","上次操作尚未结束",null);return}
                 val saving=call.method=="export"
                 val request=Intent(if(saving)Intent.ACTION_CREATE_DOCUMENT else Intent.ACTION_OPEN_DOCUMENT)
@@ -191,6 +200,24 @@ class MainActivity : FlutterActivity() {
         picker=null
         val uri=data?.data
         if(resultCode!=RESULT_OK||uri==null){reply.success(null);return}
+        if (call.method == "pickConfig") {
+            background(reply, "请选取 32 KB 以内的 UTF-8 文本文件") {
+                require(uri.scheme == "content")
+                requireNotNull(contentResolver.openInputStream(uri)).use { input ->
+                    val bytes = ByteArray(32 * 1024 + 1)
+                    var size = 0
+                    while (size < bytes.size) {
+                        val n = input.read(bytes, size, bytes.size - size)
+                        if (n < 0) break
+                        require(n > 0)
+                        size += n
+                    }
+                    require(size < bytes.size)
+                    bytes.decodeToString(endIndex = size, throwOnInvalidSequence = true)
+                }
+            }
+            return
+        }
         val pass=call.argument<String>("password")!!
         if(call.method=="export")background(reply,"备份未完成，请检查存储空间"){
             vault.export(uri,pass,call.argument<String>("payload")!!,call.argument<List<String>>("photos")!!)

@@ -179,6 +179,25 @@ class MemoryStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Stage all ordinary settings together. Failure to save the credentials
+  /// must not enable a service or update just one of its switches.
+  Future<void> importSettings(
+    Map<String, String> options,
+    Future<void> Function() saveKeys,
+  ) async {
+    await _db.transaction((txn) async {
+      for (final setting in options.entries) {
+        await txn.insert('prefs', {
+          'name': setting.key,
+          'value': setting.value,
+        }, conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      await saveKeys();
+    });
+    _prefs.addAll(options);
+    notifyListeners();
+  }
+
   Future<void> _cleanPhotos() async {
     final keep = {
       for (final m in library.entries.values) ...m.photos,

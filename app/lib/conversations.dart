@@ -4,6 +4,70 @@ import 'package:sqflite/sqflite.dart';
 
 enum ChatInput { text, voice, photo }
 
+typedef ChatDraft = ({String name, String place, String notes, bool hadPhoto});
+
+/// A link to a current record or read-only search. Never a pending write.
+class ChatContext {
+  final String? target;
+  final int? updated;
+  final bool renamed, awaitingPlace, chat;
+  final List<String> choices;
+  final ChatDraft? draft;
+  const ChatContext({
+    this.target,
+    this.updated,
+    this.renamed = false,
+    this.awaitingPlace = false,
+    this.chat = false,
+    this.choices = const [],
+    this.draft,
+  });
+
+  String encode() => jsonEncode({
+    if (target != null) 'target': target,
+    if (updated != null) 'updated': updated,
+    if (renamed) 'renamed': true,
+    if (awaitingPlace) 'awaitingPlace': true,
+    if (chat) 'chat': true,
+    if (choices.isNotEmpty) 'choices': choices,
+    if (draft case final d?)
+      'draft': {
+        'name': d.name,
+        'place': d.place,
+        'notes': d.notes,
+        'hadPhoto': d.hadPhoto,
+      },
+  });
+
+  static ChatContext? read(Object? raw) {
+    if (raw == null) return null; // Before 0.1.7, only the transcript existed.
+    try {
+      final data = jsonDecode(raw as String) as Map;
+      final draft = data['draft'] as Map?;
+      return ChatContext(
+        draft: draft == null
+            ? null
+            : (
+                name: draft['name'] as String,
+                place: draft['place'] as String,
+                notes: draft['notes'] as String,
+                hadPhoto: draft['hadPhoto'] == true,
+              ),
+        target: data['target'] as String?,
+        updated: data['updated'] as int?,
+        renamed: data['renamed'] == true,
+        awaitingPlace: data['awaitingPlace'] == true,
+        chat: data['chat'] == true,
+        choices:
+            (data['choices'] as List?)?.whereType<String>().toList() ??
+            const [],
+      );
+    } catch (_) {
+      return const ChatContext();
+    }
+  }
+}
+
 /// A completed exchange, or the first question and last answer of a session
 /// when displayed in the history list.
 class ChatEntry {
@@ -12,12 +76,14 @@ class ChatEntry {
   final DateTime time, expires;
   final List<String> photos;
   final int count;
+  final ChatContext? context;
 
   ChatEntry.fromRow(Map<String, Object?> row)
     : session = row['session'] as String,
       question = row['question'] as String,
       answer = row['answer'] as String,
       kind = ChatInput.values.byName(row['kind'] as String),
+      context = ChatContext.read(row['context']),
       time = DateTime.fromMillisecondsSinceEpoch(row['at'] as int),
       expires = DateTime.fromMillisecondsSinceEpoch(row['expires'] as int),
       photos = row['photos'] == null
@@ -43,14 +109,21 @@ class ConversationStore {
       return await _factory.openDatabase(
         _path,
         options: OpenDatabaseOptions(
-          version: 1,
+          version: 2,
+          onUpgrade: (db, before, after) async {
+            if (before < 2) {
+              await db.execute(
+                'ALTER TABLE chat_turns ADD COLUMN context TEXT',
+              );
+            }
+          },
           onCreate: (db, _) async {
             await db.execute('''
               CREATE TABLE chat_turns (
                 id INTEGER PRIMARY KEY,
                 session TEXT NOT NULL, at INTEGER NOT NULL, expires INTEGER NOT NULL,
                 kind TEXT NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL,
-                photos TEXT
+                photos TEXT, context TEXT
               )
             ''');
             await db.execute('CREATE INDEX chat_expiry ON chat_turns(expires)');
@@ -91,6 +164,7 @@ class ConversationStore {
     required String question,
     required String answer,
     List<String> photos = const [],
+    ChatContext? context,
   }) async {
     final now = clock();
     await (await _db).insert('chat_turns', {
@@ -101,6 +175,7 @@ class ConversationStore {
       'question': question,
       'answer': answer,
       if (photos.isNotEmpty) 'photos': jsonEncode(photos),
+      if (context != null) 'context': context.encode(),
     });
   }
 

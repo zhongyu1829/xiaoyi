@@ -1,8 +1,8 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xiaoyi/assistant.dart';
 import 'package:xiaoyi/cloud.dart';
@@ -524,7 +524,7 @@ void main() {
   );
 
   testWidgets(
-    'chat history groups input types, never resumes an old conversation and supports deletion',
+    'new chats stay independent, opening a saved chat resumes it and supports deletion',
     (tester) async {
       tester.view.physicalSize = const Size(360, 680);
       tester.view.devicePixelRatio = 1;
@@ -565,11 +565,22 @@ void main() {
       expect(find.text('谢谢'), findsNothing);
       await tester.tap(find.text('我的耳机在哪里？'));
       await settleDatabase(tester);
-      expect(find.text('对话详情'), findsOneWidget);
+      expect(find.text('继续对话'), findsOneWidget);
       expect(find.textContaining('语音转写'), findsOneWidget);
       expect(find.text('你好'), findsOneWidget);
       expect(calls.where((c) => c == 'listen'), hasLength(1));
       expect(home.turns, isEmpty);
+      await tester.enterText(find.byType(TextField), '早上好');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await settleDatabase(tester);
+      await tester.tap(find.byType(BackButton));
+      await settleDatabase(tester);
+      expect(find.text('3 轮'), findsOneWidget);
+      expect(find.text('谢谢'), findsNothing);
+      await tester.tap(find.text('我的耳机在哪里？'));
+      await settleDatabase(tester);
+      expect(find.text('早上好'), findsOneWidget);
       await tester.tap(find.byTooltip('删除这段对话'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('取消'));
@@ -749,6 +760,8 @@ void main() {
       expect(find.text('没有找到，换个关键词试试'), findsOneWidget);
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
+      expect(find.text('导入配置'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('联网 AI'), 200);
       expect(find.text('联网 AI'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
@@ -855,6 +868,138 @@ void main() {
       expect(db.library.ordered, isEmpty);
       expect(tester.takeException(), isNull);
       await settleDatabase(tester);
+    },
+  );
+
+  testWidgets(
+    'old thread keeps its session, original location and microphone choice after a move',
+    (tester) async {
+      await tester.runAsync(() => db.setOption('speak', '0'));
+      await tester.pumpWidget(Xiaoyi(db, Cloud(db)));
+      await tester.pumpAndSettle();
+      final home = tester.state<HomeState>(find.byType(Home));
+      late String id, session;
+      await tester.runAsync(() async {
+        await home.submit('我的鼠标放在书房');
+        id = home.assistant.focus;
+        home.go(0);
+        session = (await db.conversations.sessions()).single.session;
+        await db.save([db.library.get(id)!.copy()..place = '卧室']);
+      });
+      final rev = db.revision;
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('对话记录'));
+      await settleDatabase(tester);
+      await tester.tap(find.text('我的鼠标放在书房'));
+      await settleDatabase(tester);
+      expect(find.text('继续对话'), findsOneWidget);
+      expect(find.textContaining('记下了，鼠标在书房'), findsOneWidget);
+      expect(home.assistant.current!.id, id);
+      expect(home.assistant.current!.place, '卧室');
+      expect(db.revision, rev);
+      expect(engines, isEmpty);
+      expect(find.byTooltip('拍照'), findsOneWidget);
+      home.voice.single();
+      await tester.pumpAndSettle();
+      hearing.complete('它现在在哪');
+      await settleDatabase(tester);
+      expect(engines, hasLength(1));
+      await tester.runAsync(() async {
+        final rows = await db.conversations.messages(session);
+        expect(rows, hasLength(2));
+        expect(rows.last.kind, ChatInput.voice);
+        expect(rows.last.answer, contains('卧室'));
+        expect(rows.first.answer, contains('书房'));
+        expect(await db.conversations.sessions(), hasLength(1));
+      });
+      expect(db.revision, rev);
+      home.go(0);
+      await tester.pumpAndSettle();
+      expect(home.assistant.current, isNull);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'settings file import masks secrets and needs explicit confirmation',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 680);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final credentials = <Map>[];
+      messenger.setMockMethodCallHandler(device, (call) async {
+        if (call.method == 'connect') return [];
+        if (call.method == 'pickConfig') {
+          return 'DASHSCOPE_API_KEY=sk-private-test\n助手模式=智能\nAPPID=example\nAPIKey=testing\nAPISecret=dummy';
+        }
+        if (call.method == 'saveServiceKeys') {
+          credentials.add(call.arguments as Map);
+        }
+        return null;
+      });
+      final cloud = Cloud(db);
+      await tester.pumpWidget(Xiaoyi(db, cloud));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('导入配置'));
+      await tester.pumpAndSettle();
+      expect(find.text('复制模板'), findsOneWidget);
+      await tester.tap(find.text('选择文件'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('private-test'), findsNothing);
+      expect(find.textContaining('dummy'), findsNothing);
+      expect(find.text('讯飞凭据 · 已读取 3 项'), findsOneWidget);
+      expect(cloud.configured, isFalse);
+      expect(credentials, isEmpty);
+      await tester.ensureVisible(find.text('确认导入'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(find.text('确认导入'));
+        await db.iatAttempts();
+      });
+      await settleDatabase(tester);
+      expect(credentials.single.keys, unorderedEquals(['api', 'iat']));
+      expect(cloud.enabled, isTrue);
+      expect(cloud.smart, isTrue);
+      expect(voice.xunfei.enabled, isTrue);
+      expect(find.text('导入模型与语音配置'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'clipboard is read only on demand and cancelling leaves keys unchanged',
+    (tester) async {
+      int reads = 0;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.getData') {
+          reads++;
+          return {'text': 'sk-clipboard-fixture'};
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      final cloud = Cloud(db);
+      await tester.pumpWidget(Xiaoyi(db, cloud));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('导入配置'));
+      await tester.pumpAndSettle();
+      expect(reads, 0);
+      await tester.tap(find.text('粘贴文本'));
+      await tester.pumpAndSettle();
+      expect(reads, 1);
+      expect(find.text('千问密钥 · 已读取'), findsOneWidget);
+      expect(find.textContaining('clipboard-fixture'), findsNothing);
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      expect(cloud.key, isEmpty);
+      expect(db.flag('cloud'), isFalse);
+      expect(calls, isNot(contains('saveServiceKeys')));
     },
   );
 }

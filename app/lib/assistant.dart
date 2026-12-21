@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'cloud.dart';
+import 'conversations.dart';
 import 'memory.dart';
 import 'store.dart';
 
@@ -16,6 +17,7 @@ class Reply {
   final Map<String, String>? photoMatches;
   final bool lookup;
   final bool renamed;
+  final bool chat;
   final String? proposedName;
   bool get itemResult => lookup || photoMatches != null;
   final bool changed, choose, failed, clarify;
@@ -25,6 +27,7 @@ class Reply {
     this.photoMatches,
     this.lookup = false,
     this.renamed = false,
+    this.chat = false,
     this.proposedName,
     this.changed = false,
     this.choose = false,
@@ -101,6 +104,168 @@ class Assistant {
   bool _savingDraft = false;
   bool _awaitingPlace = false;
 
+  ChatContext contextFor(Reply reply) {
+    if (reply.chat) return const ChatContext(chat: true);
+    if (reply.choose && reply.lookup && reply.proposedName == null) {
+      return ChatContext(choices: reply.ids);
+    }
+    final pending = draft;
+    if (pending != null &&
+        pending.base == null &&
+        !pending.local &&
+        pending.search == null &&
+        (pending.name.isNotEmpty ||
+            pending.place.isNotEmpty ||
+            pending.notes.isNotEmpty)) {
+      return ChatContext(
+        renamed: pending._lastField == _ItemField.name,
+        draft: (
+          name: pending.name,
+          place: pending.place,
+          notes: pending.notes,
+          hadPhoto: pending.photos.isNotEmpty || pending.needsPhoto,
+        ),
+      );
+    }
+    if (reply.ids.length != 1 ||
+        reply.proposedName != null ||
+        pending != null) {
+      return const ChatContext();
+    }
+    final row = current;
+    if (row == null || row.id != reply.ids.single || !_public(row)) {
+      return const ChatContext();
+    }
+    return ChatContext(
+      target: row.id,
+      updated: row.updated.microsecondsSinceEpoch,
+      renamed: reply.renamed,
+      awaitingPlace: _awaitingPlace,
+    );
+  }
+
+  bool _public(Memory m) =>
+      !m.private && !lib.ancestors(m).any((p) => p.private);
+
+  // Old versions didn't store an id. Require unambiguous evidence on both
+  // sides of a turn or a saved photo. Never infer a pending edit.
+  Memory? _legacyTarget(ChatEntry entry) {
+    if (entry.answer.contains('第一个') || entry.answer.contains('第二个')) {
+      return null;
+    }
+    final matches = lib.entries.values
+        .where(
+          (m) =>
+              entry.photos.any(m.photos.contains) ||
+              m.name.isNotEmpty &&
+                  entry.answer.contains(m.name) &&
+                  (entry.question.contains(m.name) ||
+                      entry.question.isNotEmpty && entry.question == m.raw),
+        )
+        .toList();
+    return matches.length == 1 ? matches.single : null;
+  }
+
+  // Some older camera drafts ended with a generated prompt and no saved id.
+  // Only recover the fields visible in that exact prompt, never run old input.
+  ItemDraft? _legacyDraft(List<ChatEntry> entries) {
+    final last = entries.last;
+    if (last.photos.isNotEmpty || last.context != null) return null;
+    final answer = last.answer.replaceFirst(
+      RegExp(r'^(?:已撤销改名。|名称已改为「[^」]+」。)'),
+      '',
+    );
+    final name = RegExp(r'^你准备把([^。？]{1,48})放在哪里？$').firstMatch(answer);
+    final place = RegExp(r'^位置是([^。？]+)。这件东西叫什么？$').firstMatch(answer);
+    final both = RegExp(
+      r'^([^，。]{1,48})，放在([^。]+)。还要补充什么吗？说「保存」就能记下。$',
+    ).firstMatch(answer);
+    if (name == null && place == null && both == null) return null;
+    final draft = ItemDraft()
+      ..name = name?[1] ?? both?[1] ?? ''
+      ..place = place?[1] ?? both?[2] ?? ''
+      ..needsPhoto = entries.any((e) => e.kind == ChatInput.photo)
+      ..local = store.flag('privacy');
+    if (draft.name == '它') return null;
+    if (last.answer.startsWith('名称已改为')) draft._lastField = _ItemField.name;
+    draft.source.addAll([draft.name, draft.place].where((s) => s.isNotEmpty));
+    return draft;
+  }
+
+  /// Called only on a fresh assistant after the user opens a saved session.
+  /// No commands are replayed and no undo or microphone state is restored.
+  void resumeHistory(List<ChatEntry> entries) {
+    if (entries.isEmpty || _closed) return;
+    final last = entries.last;
+    final link = last.context;
+    if (link == null) {
+      draft = _legacyDraft(entries);
+      if (draft != null) return;
+    }
+    if (link?.draft case final data?) {
+      final restored = ItemDraft()
+        ..name = data.name
+        ..place = data.place
+        ..notes = data.notes
+        ..needsPhoto = data.hadPhoto
+        ..local = store.flag('privacy');
+      if (link!.renamed) restored._lastField = _ItemField.name;
+      restored.source.addAll(
+        entries.reversed
+            .takeWhile((e) => e.context?.draft != null)
+            .map((e) => e.question)
+            .where((s) => s.isNotEmpty)
+            .toList()
+            .reversed,
+      );
+      draft = restored;
+      return;
+    }
+    if (link != null && link.choices.isNotEmpty) {
+      if (link.choices.every((id) {
+        final m = lib.get(id);
+        return m != null && m.item && _public(m);
+      })) {
+        _selection = (
+          question: last.question,
+          ids: link.choices,
+          revision: store.revision,
+        );
+      }
+      return;
+    }
+    if (link?.chat == true && cloud.canAnswer) {
+      for (final e
+          in entries.reversed
+              .takeWhile((e) => e.context?.chat == true)
+              .take(2)
+              .toList()
+              .reversed) {
+        _recentChat.add({
+          'user': brief(e.question, 160),
+          'assistant': brief(e.answer, 200),
+        });
+      }
+    }
+    final anchor = entries.reversed
+        .where((e) => e.context?.chat != true)
+        .firstOrNull;
+    if (anchor == null) return;
+    final saved = anchor.context;
+    final row = saved == null
+        ? _legacyTarget(anchor)
+        : lib.get(saved.target ?? '');
+    if (row == null || !_public(row)) return;
+    focus = row.id;
+    if (anchor != last ||
+        saved?.updated != row.updated.microsecondsSinceEpoch) {
+      return;
+    }
+    _awaitingPlace =
+        saved!.awaitingPlace && row.item && lib.location(row) == '待补位置';
+    if (saved.renamed && row.item) _markChange(_ItemField.name);
+  }
+
   /// Scope temporary photos, follow-up answers and pronouns to one visit.
   Future<void> close() {
     _closed = true;
@@ -130,6 +295,7 @@ class Assistant {
     );
     pending.local = pending.local || localOnly;
     pending.photos.add(photo);
+    pending.needsPhoto = false;
     return Reply(pending.prompt(photo: true));
   }
 
@@ -146,6 +312,11 @@ class Assistant {
 
   Future<Reply> _saveDraft(ItemDraft pending, bool Function() valid) async {
     if (_savingDraft) return const Reply('正在保存。');
+    if (pending.name.isEmpty &&
+        pending.photos.isEmpty &&
+        pending.base == null) {
+      return const Reply('请先告诉我物品的名字，或补一张照片。');
+    }
     _savingDraft = true;
     final copies = <File>[];
     var committed = false;
@@ -598,7 +769,7 @@ class Assistant {
       if (chat) {
         _recentChat.add({'user': brief(question, 160), 'assistant': response});
         if (_recentChat.length > 2) _recentChat.removeAt(0);
-        return Reply(response);
+        return Reply(response, chat: true);
       }
       if (location) {
         // Only accept a location template. The database supplies both facts.
@@ -665,6 +836,10 @@ class Assistant {
     final query =
         !saveNote &&
         (queryOnly ||
+            _recentChat.isNotEmpty &&
+                RegExp(
+                  r'^(?:继续讲|接着说|再说说|再详细|详细点|说具体|展开说|再举个|换个例子)',
+                ).hasMatch(raw) ||
             _question.hasMatch(raw) ||
             RegExp(
               r'^(?:请|麻烦|你能|能不能)?(?:帮我推荐|帮我想|给我讲|建议一下|告诉我|推荐几|推荐一|陪我聊|聊一聊|讲个故事)',
@@ -930,6 +1105,7 @@ class Assistant {
           localOnly: local,
           combineAnswer: !queryOnly,
           preferAnswerModel: query,
+          recent: query && !queryOnly ? _recentChat : const [],
         );
       } catch (_) {
         failed = true;
@@ -947,7 +1123,7 @@ class Assistant {
             text.length <= 200) {
           _recentChat.add({'user': brief(raw, 160), 'assistant': text.trim()});
           if (_recentChat.length > 2) _recentChat.removeAt(0);
-          return Reply(text.trim());
+          return Reply(text.trim(), chat: true);
         }
         return const Reply('我可以帮你记录和找东西。');
       }

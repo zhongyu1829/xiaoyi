@@ -13,6 +13,7 @@ import 'conversations.dart';
 import 'device.dart';
 import 'iat.dart';
 import 'memory.dart';
+import 'service_config.dart';
 import 'store.dart';
 
 part 'home.dart';
@@ -20,6 +21,7 @@ part 'history.dart';
 part 'results.dart';
 part 'records.dart';
 part 'settings.dart';
+part 'config_import.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();

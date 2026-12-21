@@ -61,14 +61,85 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
   final keyboard = FocusNode(), searchBox = FocusNode();
   final turns = <_Turn>[];
   String _session = newId();
+  final _past = <ChatEntry>[];
+  String? _historySearch;
+  int _historySource = 0;
+  Timer? _historyExpiry;
 
-  Future<void> openHistory() async {
+  Future<void> openHistory({String search = ''}) async {
     voice.end();
     FocusScope.of(context).unfocus();
-    await Navigator.of(
+    final saved = await Navigator.of(context).push<_SavedChat>(
+      MaterialPageRoute(builder: (_) => _HistoryPage(this, search)),
+    );
+    if (!mounted) return;
+    if (saved != null) {
+      setState(() {
+        _resetChat();
+        _historySource = page;
+        _historySearch = saved.search;
+        page = 0;
+        chat = true;
+        _session = saved.messages.last.session;
+        _past.addAll(saved.messages);
+        _expireHistory();
+        assistant.resumeHistory(_past);
+      });
+    }
+    _handleEntries();
+  }
+
+  void _expireHistory() {
+    _historyExpiry?.cancel();
+    final now = db.conversations.clock();
+    _past.removeWhere((e) => !e.expires.isAfter(now));
+    if (_past.isEmpty) return;
+    final next = _past
+        .map((e) => e.expires)
+        .reduce((a, b) => a.isBefore(b) ? a : b);
+    _historyExpiry = Timer(
+      next.difference(now) + const Duration(milliseconds: 10),
+      () {
+        if (!mounted) return;
+        setState(() {
+          _expireHistory();
+          if (turns.isEmpty &&
+              !busy &&
+              (assistant.draft == null || _past.isEmpty)) {
+            assistant.close();
+            assistant = _newAssistant()..resumeHistory(_past);
+          }
+        });
+        unawaited(db.pruneConversations());
+      },
+    );
+  }
+
+  void _leaveChat() {
+    final search = _historySearch;
+    go(search == null ? 0 : _historySource);
+    if (search != null) openHistory(search: search);
+  }
+
+  Future<void> _deleteChat() async {
+    if (busy || _historySearch == null) return;
+    final id = _session;
+    final yes = await confirm(
       context,
-    ).push<void>(MaterialPageRoute(builder: (_) => _HistoryPage(this)));
-    if (mounted) _handleEntries();
+      '删除这段对话？',
+      '删除后无法恢复。已保存的记忆、照片和位置变化都会保留。',
+      '删除',
+    );
+    if (!yes || !mounted || id != _session) return;
+    setState(() => busy = true);
+    try {
+      await db.conversations.deleteSession(id);
+      if (mounted && id == _session) _leaveChat();
+    } catch (_) {
+      if (!mounted || id != _session) return;
+      setState(() => busy = false);
+      notice('未能删除对话，请重试');
+    }
   }
 
   void _append(_Turn turn) {
@@ -108,6 +179,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
             question: turn.input,
             answer: lines.join('\n'),
             photos: files,
+            context: assistant.contextFor(reply),
           )
           .catchError((Object _) {
             if (mounted) notice('这轮对话未能存入历史，请检查手机存储空间');
@@ -198,6 +270,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     device.setMethodCallHandler(null);
     db.removeListener(redraw);
+    _historyExpiry?.cancel();
     voice.removeListener(redraw);
     voice.dispose();
     assistant.close();
@@ -268,6 +341,9 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     assistant.close();
     assistant = _newAssistant();
     turns.clear();
+    _historySearch = null;
+    _historyExpiry?.cancel();
+    _past.clear();
     _session = newId();
     _shown = null;
     input.clear();
@@ -552,7 +628,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
           if (showingResults) {
             collapseResults();
           } else {
-            go(0);
+            _leaveChat();
           }
         }
       },
@@ -1088,14 +1164,24 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
         turn: _shown!,
       );
     }
+    final stored = <String>{
+      if (_past.isNotEmpty)
+        for (final m in db.library.entries.values)
+          if (m.photos.isNotEmpty &&
+              !m.private &&
+              !db.library.ancestors(m).any((p) => p.private))
+            ...m.photos,
+    };
     return ListView.builder(
       reverse: true,
       padding: const EdgeInsets.fromLTRB(18, 10, 18, 12),
       keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-      itemCount: turns.length + (busy ? 1 : 0),
+      itemCount: _past.length + turns.length + (busy ? 1 : 0),
       itemBuilder: (_, i) {
         if (busy && i == 0) return _bubble('正在整理…', false);
-        final turn = turns[turns.length - 1 - i + (busy ? 1 : 0)];
+        final index = turns.length - 1 - i + (busy ? 1 : 0);
+        if (index < 0) return _exchange(_past[_past.length + index], stored);
+        final turn = turns[index];
         final r = turn.reply;
         final results = r.ids.map(db.library.get).whereType<Memory>().toList();
         final latest = turn == turns.last && turn.revision == db.revision;
@@ -1331,7 +1417,11 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       Text(
-                        '${draft.local ? '仅本机 · ' : ''}待保存${draft.photos.length > 1 ? ' · ${draft.photos.length} 张照片' : ''}',
+                        '${draft.local ? '仅本机 · ' : ''}待保存${draft.needsPhoto
+                            ? ' · 可补拍'
+                            : draft.photos.length > 1
+                            ? ' · ${draft.photos.length} 张照片'
+                            : ''}',
                         style: const TextStyle(fontSize: 12, color: teal),
                       ),
                       Text(
@@ -1380,7 +1470,12 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
               Row(
                 children: [
                   if (photo == null)
-                    const Expanded(child: Text('退出会丢弃草稿', style: small))
+                    Expanded(
+                      child: Text(
+                        draft.needsPhoto ? '临时照片已清理' : '尚未存入记忆',
+                        style: small,
+                      ),
+                    )
                   else ...[
                     TextButton.icon(
                       onPressed: busy ? null : () => submit('这个东西上次放哪了？'),
@@ -1545,14 +1640,22 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     children: [
       Row(
         children: [
-          BackButton(onPressed: () => go(0)),
+          BackButton(onPressed: _leaveChat),
           sprout(27),
           gap,
-          const Text(
-            '小忆',
-            style: TextStyle(fontSize: 19, fontWeight: FontWeight.w700),
+          Expanded(
+            child: Text(
+              _historySearch == null ? '小忆' : '继续对话',
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 19, fontWeight: FontWeight.w700),
+            ),
           ),
-          const Spacer(),
+          if (_historySearch != null)
+            IconButton(
+              tooltip: '删除这段对话',
+              onPressed: busy ? null : _deleteChat,
+              icon: const Icon(Icons.delete_outline_rounded),
+            ),
           TextButton.icon(
             onPressed: busy || db.flag('privacy')
                 ? null
@@ -1581,7 +1684,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
         ],
       ),
       Expanded(
-        child: turns.isEmpty && !busy
+        child: turns.isEmpty && _past.isEmpty && !busy
             ? const Center(child: Text('说说想记住的事，或问我放在哪儿了', style: small))
             : _messages(),
       ),
@@ -1653,7 +1756,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
         children: [
           Row(
             children: [
-              BackButton(onPressed: () => go(0)),
+              BackButton(onPressed: _leaveChat),
               const Spacer(),
               Text(
                 voice.continuous ? '连续对话' : '说一句',
@@ -1816,7 +1919,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                         backgroundColor: const Color(0xffffeddd),
                         foregroundColor: const Color(0xffaa450c),
                       ),
-                      onPressed: voice.continuous ? () => go(0) : voice.end,
+                      onPressed: voice.continuous ? _leaveChat : voice.end,
                       child: Text(voice.continuous ? '结束对话' : '取消'),
                     ),
                   ),

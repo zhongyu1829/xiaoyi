@@ -13,6 +13,20 @@ class _SettingsState extends State<Settings> {
   Cloud get cloud => home.cloud;
   Xunfei get iat => home.voice.xunfei;
 
+  Future<void> importServices() async {
+    final owner = home;
+    owner.voice.end();
+    final saved = await Navigator.of(
+      context,
+    ).push<bool>(MaterialPageRoute(builder: (_) => _ConfigImport(owner.cloud)));
+    if (!mounted) return;
+    if (saved == true) {
+      owner.redraw();
+      owner.notice(db.forceOffline ? '配置已导入，当前仍只用本机' : '配置已导入，可直接使用');
+    }
+    owner._handleEntries();
+  }
+
   Future<void> showIatHistory() async {
     try {
       final rows = await db.iatAttempts();
@@ -311,7 +325,7 @@ class _SettingsState extends State<Settings> {
           children: [
             Text(
               answer
-                  ? '选联网模型后，可发送问题、本页最近两轮闲聊和命中的非私密生活摘要。物品位置由手机填入。每轮可能增加一次收费请求。'
+                  ? '选联网模型后，可发送问题、这段对话最近两轮非私密闲聊和命中的非私密生活摘要。物品位置由手机填入。每轮可能增加一次收费请求。'
                   : '用于理解口语、提取检索词、整理记录和经确认的识图。智能模式还会参考当前物品和上次修改字段。',
               style: small,
             ),
@@ -467,7 +481,7 @@ class _SettingsState extends State<Settings> {
             children: [
               Text(
                 save
-                    ? '包括所有本机记录、历史和照片。请保管好密码，遗忘后无法找回。'
+                    ? '包括本机记忆、位置历史和已存照片。对话和密钥不进备份。请保管好密码。'
                     : '输入导出时使用的密码，再选择 .xybackup 文件。',
               ),
               space,
@@ -619,9 +633,20 @@ class _SettingsState extends State<Settings> {
       padding: inset,
       children: [
         const SizedBox(height: 18),
-        const Text(
-          '设置',
-          style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700),
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                '设置',
+                style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700),
+              ),
+            ),
+            TextButton.icon(
+              onPressed: importServices,
+              icon: const Icon(Icons.file_download_outlined, size: 20),
+              label: const Text('导入配置'),
+            ),
+          ],
         ),
         title('语音与隐私'),
         panel(

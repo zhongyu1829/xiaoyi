@@ -36,15 +36,22 @@ class Vault(private val context: Context) {
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
         return gen.generateKey()
     }
-    fun saveKey(text: String, slot: String = "api") {
-        if (text.isBlank()) {
-            check(pref.edit().remove(slot).commit())
-            return
+    fun saveKey(text: String, slot: String = "api") = saveKeys(mapOf(slot to text))
+
+    fun saveKeys(keys: Map<String, String>) {
+        require(keys.isNotEmpty() && keys.keys.all { it == "api" || it == "iat" })
+        val edit = pref.edit()
+        for ((slot, text) in keys) {
+            if (text.isBlank()) {
+                edit.remove(slot)
+            } else {
+                val cipher = Cipher.getInstance(algorithm)
+                cipher.init(Cipher.ENCRYPT_MODE, deviceKey())
+                val bytes = cipher.iv + cipher.doFinal(text.toByteArray())
+                edit.putString(slot, Base64.encodeToString(bytes, Base64.NO_WRAP))
+            }
         }
-        val c=Cipher.getInstance(algorithm)
-        c.init(Cipher.ENCRYPT_MODE,deviceKey())
-        val bytes=c.iv+c.doFinal(text.toByteArray())
-        check(pref.edit().putString(slot,Base64.encodeToString(bytes,Base64.NO_WRAP)).commit())
+        check(edit.commit())
     }
     fun loadKey(slot: String = "api"): String {
         val value=pref.getString(slot,null) ?: return ""
