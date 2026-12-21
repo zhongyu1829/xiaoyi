@@ -54,7 +54,7 @@ class Voice(private val activity: Activity, private val channel: MethodChannel) 
         if (error != null) pending?.error("speech", error, null) else pending?.success(value)
     }
 
-    fun listen(local: Boolean, reply: MethodChannel.Result) {
+    fun listen(local: Boolean, reply: MethodChannel.Result, stream: Int? = null) {
         cancel()
         waiting = reply
         if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
@@ -66,7 +66,7 @@ class Voice(private val activity: Activity, private val channel: MethodChannel) 
             val old = recognizer
             recognizer = null
             runCatching { old?.cancel(); old?.destroy() }
-            offline.start({ kind, data -> channel.invokeMethod(kind, data) }, ::finish)
+            offline.start({ kind, data -> channel.invokeMethod(kind, data) }, ::finish, stream)
         }
         if (local) {
             startOffline()

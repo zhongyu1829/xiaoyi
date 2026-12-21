@@ -10,6 +10,7 @@ import 'package:sqflite/sqflite.dart';
 import 'assistant.dart';
 import 'cloud.dart';
 import 'device.dart';
+import 'iat.dart';
 import 'memory.dart';
 import 'store.dart';
 

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'assistant.dart';
+import 'iat.dart';
 import 'store.dart';
 import 'memory.dart';
 
@@ -24,7 +25,25 @@ class VoiceSession extends ChangeNotifier {
   final MemoryStore store;
   final Future<Reply> Function(String text, bool Function() valid) submit;
   final void Function(String text) notice;
-  VoiceSession(this.store, this.submit, this.notice);
+  VoiceSession(this.store, this.submit, this.notice, {Xunfei? xunfei})
+    : xunfei =
+          xunfei ??
+          Xunfei(
+            store,
+            online: () async =>
+                await device.invokeMethod<bool>('online') == true,
+            keys: () async =>
+                IatKeys.parse(await device.invokeMethod<String>('loadIat')),
+          );
+  final Xunfei xunfei;
+  IatTurn? _relay;
+  String engine = '本机离线';
+  void audio(int stream, Uint8List pcm) {
+    if (_listening && !localOnly && !store.flag('privacy')) {
+      _relay?.audio(stream, pcm);
+    }
+  }
+
   Phase phase = Phase.idle;
   bool continuous = false, dragCancel = false, holding = false;
   String draft = '';
@@ -155,6 +174,8 @@ class VoiceSession extends ChangeNotifier {
 
   void end({bool pause = false}) {
     stopPrompt();
+    _relay?.cancel();
+    _relay = null;
     if (!active) return;
     _startGuard?.cancel();
     level = 0;
@@ -185,6 +206,26 @@ class VoiceSession extends ChangeNotifier {
       do {
         draft = '';
         level = 0;
+        final private = localOnly || store.flag('privacy');
+        final useSystem = !private && !xunfei.enabled && store.flag('system');
+        final relay = xunfei.start(
+          private: private,
+          report: (status) {
+            if (valid()) {
+              engine = status;
+              notifyListeners();
+            }
+          },
+        );
+        _relay = relay;
+        relay?.onFinal = () {
+          if (valid() && _relay == relay && !holding) finish();
+        };
+        engine = private
+            ? '仅本机 · 离线听写'
+            : useSystem
+            ? '系统识别'
+            : xunfei.status;
         _set(Phase.preparing);
         _listening = true;
         _startGuard = Timer(const Duration(seconds: 7), () {
@@ -192,14 +233,20 @@ class VoiceSession extends ChangeNotifier {
           end(pause: continuous);
           notice('麦克风没有响应，请检查录音权限后重试，也可改用打字');
         });
-        final result = await device.invokeMethod<String>(
+        final localResult = await device.invokeMethod<String>(
           'listen',
-          localOnly || !store.flag('system'),
+          relay == null ? !useSystem : {'stream': relay.id},
         );
         if (!valid()) return;
         _startGuard?.cancel();
         _listening = false;
-        if (result == null) break;
+        if (localResult == null) break;
+        if (relay != null) _set(Phase.thinking);
+        final result = relay == null
+            ? localResult
+            : await relay.finish(localResult);
+        if (!valid()) return;
+        _relay = null;
         draft = result.trim();
         notifyListeners();
         if (_release != null) await _release!.future;
@@ -240,6 +287,8 @@ class VoiceSession extends ChangeNotifier {
 
   @override
   void dispose() {
+    _relay?.cancel();
+    _relay = null;
     _startGuard?.cancel();
     stopPrompt();
     ++_epoch;

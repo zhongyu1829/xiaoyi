@@ -83,6 +83,7 @@ class Assistant {
   final Cloud cloud;
   final ComparePhotos? comparePhotos;
   final RequestPreview? requestPreview;
+  final _recentChat = <Json>[];
   String focus = '';
   ItemDraft? draft;
   bool _closed = false;
@@ -92,6 +93,7 @@ class Assistant {
   /// Scope temporary photos, follow-up answers and pronouns to one visit.
   Future<void> close() {
     _closed = true;
+    _recentChat.clear();
     focus = '';
     return _discard();
   }
@@ -469,6 +471,65 @@ class Assistant {
     return _say('$date 的记录，${brief(label, 125)}', m);
   }
 
+  Future<Reply> _answerWithModel(
+    String question,
+    Reply fallback,
+    bool Function() valid, {
+    required bool local,
+    bool chat = false,
+  }) async {
+    if (local ||
+        !cloud.canAnswer ||
+        fallback.choose ||
+        draft != null ||
+        fallback.ids.length > 1 ||
+        !valid()) {
+      return fallback;
+    }
+    final m = fallback.ids.isEmpty ? null : lib.get(fallback.ids.single);
+    if (!chat && m == null) return fallback;
+    if (m != null && (m.private || lib.ancestors(m).any((p) => p.private))) {
+      return fallback;
+    }
+    final location = m?.item == true;
+    if (location && !fallback.text.contains('上次记录在 ')) return fallback;
+    try {
+      final response = await cloud.answer(
+        question,
+        localOnly: local,
+        location: location,
+        evidence: chat || location ? null : fallback.text,
+        recent: chat ? _recentChat : const [],
+      );
+      if (!valid()) return const Reply('已取消');
+      if (response.isEmpty) return fallback;
+      if (chat) {
+        _recentChat.add({'user': brief(question, 160), 'assistant': response});
+        if (_recentChat.length > 2) _recentChat.removeAt(0);
+        return Reply(response);
+      }
+      if (location) {
+        // Only accept a location template. The database supplies both facts.
+        if (!RegExp(
+          r'^[我帮你上次最后一次这里查到的记得录显示根据看找到啦了好，,：: ]*\{物品\}[上次还放存记录是着位于就在，,：: ]*\{位置\}[里哦哟呢呀。！! ]*$',
+        ).hasMatch(response)) {
+          return fallback;
+        }
+        return Reply(
+          response
+              .replaceFirst('{位置}', lib.location(m!))
+              .replaceFirst('{物品}', m.name),
+          ids: fallback.ids,
+        );
+      }
+      final numbers = RegExp(r'\d+(?:\.\d+)?').allMatches(response);
+      if (numbers.any((n) => !fallback.text.contains(n[0]!))) return fallback;
+      return Reply(response, ids: fallback.ids);
+    } catch (_) {
+      return valid() ? fallback : const Reply('已取消');
+    }
+  }
+
   Future<Reply> turn(
     String input, {
     bool localOnly = false,
@@ -487,9 +548,17 @@ class Assistant {
         (stillValid?.call() ?? true) &&
         initialRevision == store.revision;
     if (!valid()) return const Reply('已取消');
-    final query = !saveNote && (queryOnly || _question.hasMatch(raw));
+    final query =
+        !saveNote &&
+        (queryOnly ||
+            _question.hasMatch(raw) ||
+            RegExp(
+              r'^(?:请|麻烦|你能|能不能)?(?:帮我推荐|帮我想|给我讲|建议一下|告诉我|推荐几|推荐一|陪我聊|聊一聊|讲个故事)',
+            ).hasMatch(raw));
     final local =
         localOnly ||
+        store.flag('privacy') ||
+        draft?.local == true ||
         current?.private == true &&
             RegExp('它|刚才|之前|那个|这件|那顿|上次|刚刚|这个|这张|他|她').hasMatch(raw) ||
         lib.entries.values.any(
@@ -500,6 +569,7 @@ class Assistant {
                       .split(RegExp('[、,， ]+'))
                       .any((word) => word.isNotEmpty && raw.contains(word))),
         );
+    if (local) _recentChat.clear();
     final photo = draft;
     if (photo != null &&
         photo.photos.isNotEmpty &&
@@ -510,6 +580,25 @@ class Assistant {
         chosen,
         local || photo.local,
         () => valid() && identical(draft, photo),
+      );
+    }
+    if (!saveNote &&
+        photo == null &&
+        !queryOnly &&
+        chosen == null &&
+        RegExp(
+          r'^(?:你好|您好|在吗|在么|早上好|晚上好|嗨|哈喽|小忆|小易|小艺|你好小忆|小忆你好|你是谁|你能做什么|你会什么|陪我聊聊|谢谢你?|再见|hello|hi)[啊呀！!。？? ]*$',
+          caseSensitive: false,
+        ).hasMatch(raw)) {
+      final fallback = RegExp('谢谢|再见').hasMatch(raw)
+          ? '不客气。'
+          : '我在。你想记点什么，还是找一件东西？';
+      return _answerWithModel(
+        raw,
+        Reply(fallback),
+        valid,
+        local: local,
+        chat: true,
       );
     }
     if (!query && !saveNote) {
@@ -655,7 +744,14 @@ class Assistant {
       }
     } else if (query) {
       final results = _lookup(raw, []);
-      if (results.isNotEmpty) return _answer(raw, results, chosen);
+      if (results.isNotEmpty) {
+        return _answerWithModel(
+          raw,
+          _answer(raw, results, chosen),
+          valid,
+          local: local || queryOnly || chosen != null,
+        );
+      }
     }
 
     Json fields = {};
@@ -668,12 +764,28 @@ class Assistant {
       }
       if (!valid()) return const Reply('内容已变更，已停止处理。');
     }
-    if (query || fields['query'] is List) {
+    if (fields['chat'] == true &&
+        !queryOnly &&
+        !RegExp('放哪|在哪|之前|上次|记得|我.{0,10}哪|借给谁|多少钱').hasMatch(raw)) {
+      return _answerWithModel(
+        raw,
+        const Reply('我可以帮你记录和找东西。想聊更多，可以在设置里选择回答模型。'),
+        valid,
+        local: local,
+        chat: true,
+      );
+    }
+    if (query || fields['query'] is List || fields['chat'] == true) {
       final words = fields['query'] is List
           ? (fields['query'] as List).whereType<String>().take(4).toList()
           : <String>[];
       if (failed) return const Reply('联网查询失败，本机没有找到对应记录。', failed: true);
-      return _answer(raw, _lookup(raw, words), chosen);
+      return _answerWithModel(
+        raw,
+        _answer(raw, _lookup(raw, words), chosen),
+        valid,
+        local: local || queryOnly || chosen != null,
+      );
     }
     if (fields['items'] is List) {
       final moves = <_Move>[];

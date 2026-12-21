@@ -132,7 +132,7 @@ class _EditorState extends State<Editor> {
     ...widget.images,
   ];
   late final temporary = {...widget.images};
-  late bool local = old?.private ?? widget.local,
+  late bool local = db.flag('privacy') || (old?.private ?? widget.local),
       item = old?.item ?? (widget.images.isNotEmpty || widget.raw == null);
   late String parent = widget.move ? '' : old?.parent ?? '';
   late DateTime when =
@@ -431,7 +431,9 @@ class _EditorState extends State<Editor> {
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   value: local,
-                  onChanged: (v) => setState(() => local = v),
+                  onChanged: db.flag('privacy')
+                      ? null
+                      : (v) => setState(() => local = v),
                   title: const Text('仅本机'),
                   subtitle: const Text('这条记录和照片不发给联网 AI'),
                 ),

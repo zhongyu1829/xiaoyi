@@ -1,10 +1,13 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xiaoyi/assistant.dart';
 import 'package:xiaoyi/cloud.dart';
 import 'package:xiaoyi/device.dart';
+import 'package:xiaoyi/iat.dart';
 import 'package:xiaoyi/main.dart';
 import 'package:xiaoyi/memory.dart';
 import 'package:xiaoyi/store.dart';
@@ -18,6 +21,7 @@ void main() {
   late MemoryStore db;
   late VoiceSession voice;
   late List<String> calls, submitted, alerts;
+  late List<Object?> engines;
   late Completer<String?> hearing;
   late Completer<bool> speaking;
   late Map<String, double> similarities;
@@ -26,6 +30,7 @@ void main() {
     dir = await Directory.systemTemp.createTemp('xy-voice-');
     db = await testStore(dir);
     calls = [];
+    engines = [];
     submitted = [];
     alerts = [];
     similarities = {};
@@ -40,6 +45,7 @@ void main() {
         case 'matchPhotos':
           return similarities;
         case 'listen':
+          engines.add(call.arguments);
           hearing = Completer<String?>();
           return hearing.future;
         case 'speak':
@@ -61,6 +67,65 @@ void main() {
     await dir.delete(recursive: true);
   });
   Future<void> flush() => Future<void>.delayed(Duration.zero);
+  test(
+    'dual engine submits only the final transcript, privacy beats system and cloud',
+    () async {
+      await db.setOption('iat', '1');
+      await db.setOption('iatConfigured', '1');
+      await db.setOption('speak', '0');
+      final server = StreamController<String>();
+      final finalResult = Completer<void>();
+      final service = Xunfei(
+        db,
+        online: () async => true,
+        keys: () async => const IatKeys('demo', 'test', 'secret'),
+        connect: (uri) async => (
+          messages: server.stream,
+          send: (String data) {
+            if (jsonDecode(data)['data']['status'] == 2) {
+              server.add(
+                '{"code":0,"data":{"status":2,"result":{"sn":1,"ws":[{"cw":[{"w":"联网结果"}]}]}}}',
+              );
+            }
+          },
+          close: () {
+            unawaited(server.close());
+          },
+        ),
+      );
+      voice.dispose();
+      voice = VoiceSession(
+        db,
+        (s, valid) async {
+          submitted.add(s);
+          if (!finalResult.isCompleted) finalResult.complete();
+          return const Reply('好的');
+        },
+        alerts.add,
+        xunfei: service,
+      );
+      voice.single();
+      await flush();
+      voice.audio(
+        (engines.single as Map)['stream'],
+        Uint8List.fromList(List.filled(1280, 10)),
+      );
+      hearing.complete('本机识别');
+      await finalResult.future.timeout(const Duration(seconds: 5));
+      await flush();
+      expect(submitted, ['联网结果']);
+      expect(service.used, 1);
+      await db.setOption('privacy', '1');
+      await db.setOption('system', '1');
+      voice.single();
+      await flush();
+      expect(engines.last, isTrue);
+      hearing.complete('仅本机识别');
+      await flush();
+      expect(submitted, ['联网结果', '仅本机识别']);
+      expect(service.used, 1);
+    },
+  );
   test(
     'hold buffers a final result until release, then stops after one response',
     () async {

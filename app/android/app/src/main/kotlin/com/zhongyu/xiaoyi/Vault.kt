@@ -36,18 +36,18 @@ class Vault(private val context: Context) {
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
         return gen.generateKey()
     }
-    fun saveKey(text: String) {
+    fun saveKey(text: String, slot: String = "api") {
         if (text.isBlank()) {
-            check(pref.edit().remove("api").commit())
+            check(pref.edit().remove(slot).commit())
             return
         }
         val c=Cipher.getInstance(algorithm)
         c.init(Cipher.ENCRYPT_MODE,deviceKey())
         val bytes=c.iv+c.doFinal(text.toByteArray())
-        check(pref.edit().putString("api",Base64.encodeToString(bytes,Base64.NO_WRAP)).commit())
+        check(pref.edit().putString(slot,Base64.encodeToString(bytes,Base64.NO_WRAP)).commit())
     }
-    fun loadKey(): String {
-        val value=pref.getString("api",null) ?: return ""
+    fun loadKey(slot: String = "api"): String {
+        val value=pref.getString(slot,null) ?: return ""
         val data=Base64.decode(value, Base64.NO_WRAP)
         val c=Cipher.getInstance(algorithm)
         c.init(Cipher.DECRYPT_MODE,deviceKey(),GCMParameterSpec(128,data,0,12))

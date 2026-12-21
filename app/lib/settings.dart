@@ -11,6 +11,176 @@ class _SettingsState extends State<Settings> {
   HomeState get home => widget.home;
   MemoryStore get db => home.db;
   Cloud get cloud => home.cloud;
+  Xunfei get iat => home.voice.xunfei;
+
+  Future<void> configureSpeech() async {
+    var appId = '', key = '', secret = '', limit = iat.limit.toString();
+    String? error;
+    final configured = iat.configured;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, set) {
+          Widget field(
+            String name,
+            ValueChanged<String> update, {
+            bool hidden = false,
+          }) => Padding(
+            padding: const EdgeInsets.only(bottom: 10),
+            child: TextField(
+              obscureText: hidden,
+              enableSuggestions: false,
+              autocorrect: false,
+              onChanged: (v) => update(v.trim()),
+              decoration: InputDecoration(labelText: name),
+            ),
+          );
+          return AlertDialog(
+            scrollable: true,
+            title: const Text('讯飞语音听写'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('开启后，每句录音会发给讯飞，手机同步离线听写。断网或达到上限时只用本机。'),
+                space,
+                Text(
+                  configured ? '三项留空可沿用原密钥。' : '填写讯飞开放平台「语音听写（流式版）」的三项凭据。',
+                  style: small,
+                ),
+                space,
+                field('AppID', (v) => appId = v),
+                field('APIKey', (v) => key = v, hidden: true),
+                field('APISecret', (v) => secret = v, hidden: true),
+                TextFormField(
+                  initialValue: limit,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: '每日调用上限（1 至 500）',
+                  ),
+                  onChanged: (v) => limit = v.trim(),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  '额度和费用以讯飞控制台为准。这里只统计本机尝试次数，按北京时间换日。密钥在手机加密保存，不随备份导出。',
+                  style: small,
+                ),
+                if (error != null)
+                  Text(
+                    error!,
+                    style: TextStyle(color: Theme.of(ctx).colorScheme.error),
+                  ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消'),
+              ),
+              FilledButton(
+                onPressed: () {
+                  final n = int.tryParse(limit);
+                  if (n == null || n < 1 || n > 500) {
+                    set(() => error = '请填写 1 到 500 之间的整数');
+                    return;
+                  }
+                  if ((!configured ||
+                          [appId, key, secret].any((v) => v.isNotEmpty)) &&
+                      !IatKeys(appId, key, secret).valid) {
+                    set(() => error = '请完整填写三项凭据');
+                    return;
+                  }
+                  Navigator.pop(ctx, true);
+                },
+                child: const Text('开启双引擎'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
+    if (accepted != true || !mounted) return;
+    try {
+      if (appId.isNotEmpty) {
+        await device.invokeMethod<void>(
+          'saveIat',
+          IatKeys(appId, key, secret).encode(),
+        );
+        await db.setOption('iatConfigured', '1');
+        await db.setOption('iatAuth', '0');
+      }
+      await db.setOption('iatLimit', limit);
+      await db.setOption('system', '0');
+      await db.setOption('iat', '1');
+    } catch (e) {
+      if (mounted) home.notice(failure(e));
+    }
+  }
+
+  Future<void> removeSpeech() async {
+    if (!await confirm(context, '移除讯飞密钥？', '将关闭讯飞听写，保留本机离线识别。', '移除') ||
+        !mounted) {
+      return;
+    }
+    try {
+      await db.setOption('iat', '0');
+      await device.invokeMethod<void>('saveIat', '');
+      await db.setOption('iatConfigured', '0');
+    } catch (e) {
+      if (mounted) home.notice(failure(e));
+    }
+  }
+
+  Future<void> selectModel({required bool answer}) async {
+    final current = answer ? cloud.answering : cloud.understanding;
+    final selection = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(answer ? '回答模型' : '理解与识图模型'),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              answer
+                  ? '选联网模型后，可发送问题、本页最近两轮闲聊和命中的非私密生活摘要。物品位置由手机填入。每轮可能增加一次收费请求。'
+                  : '用于理解口语、提取检索词、整理记录和经确认的识图。简单指令优先在手机处理。',
+              style: small,
+            ),
+            space,
+            for (final model in <AiModel?>[if (answer) null, ...AiModel.values])
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(model?.label ?? '本机回答'),
+                subtitle: Text(
+                  model == null
+                      ? '无额外请求'
+                      : model == AiModel.flash
+                      ? '省费用，适合日常使用'
+                      : '适合复杂问题，单价更高',
+                ),
+                trailing: current == model
+                    ? const Icon(Icons.check_circle, color: teal)
+                    : null,
+                onTap: () => Navigator.pop(ctx, model?.id ?? 'local'),
+              ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+        ],
+      ),
+    );
+    if (selection == null || !mounted) return;
+    await db.setOption(answer ? 'answering' : 'understanding', selection);
+    if (mounted && !cloud.configured && selection != 'local') {
+      home.notice('已选择模型，开启联网 AI 后生效');
+    }
+  }
 
   Future<void> configure({bool enable = true}) async {
     String secret = '';
@@ -25,7 +195,7 @@ class _SettingsState extends State<Settings> {
             mainAxisSize: MainAxisSize.min,
             children: [
               const Text(
-                '使用通义千问北京地域的 Qwen3.5-Flash。需要理解的输入文字和主动识别的图片会发送给服务商，可能产生费用。',
+                '使用阿里云百炼北京地域。需要理解的问题、主动识别的缩略图，以及选择联网回答时的相关非私密摘要会发送给服务商，可能产生费用。',
               ),
               space,
               TextField(
@@ -286,10 +456,24 @@ class _SettingsState extends State<Settings> {
           '设置',
           style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700),
         ),
-        title('语音与智能'),
+        title('语音与隐私'),
         panel(
           Column(
             children: [
+              toggle(
+                Icons.privacy_tip_outlined,
+                '隐私模式',
+                db.flag('privacy'),
+                (v) async {
+                  await db.setOption('privacy', v ? '1' : '0');
+                  if (mounted) {
+                    home.local = v;
+                    home.voice.localOnly = v;
+                    home.redraw();
+                  }
+                },
+                note: '只用内置听写和本机回答，暂停讯飞、系统识别和联网 AI。',
+              ),
               toggle(
                 Icons.volume_up_outlined,
                 '语音播报',
@@ -298,35 +482,87 @@ class _SettingsState extends State<Settings> {
                 note: '优先用手机离线中文音色。缺少音色时只朗读常用提示，打字默认静音',
               ),
               toggle(
-                Icons.mic_none_rounded,
-                '优先使用系统识别',
-                db.flag('system'),
+                Icons.graphic_eq_rounded,
+                '讯飞双引擎',
+                iat.enabled,
                 (v) async {
-                  if (v &&
-                      !await confirm(
-                        context,
-                        '使用系统语音服务？',
-                        '手机可能将音频传给系统语音服务商。仅本机模式始终使用内置离线识别。',
-                        '允许',
-                      )) {
-                    return;
+                  if (v) {
+                    await configureSpeech();
+                  } else {
+                    await db.setOption('iat', '0');
                   }
-                  await db.setOption('system', v ? '1' : '0');
                 },
-                note: '默认使用内置中文识别。系统识别启动失败时自动切回内置识别。',
+                note: iat.enabled ? iat.status : '联网优先讯飞，失败自动使用本机结果',
               ),
-              toggle(Icons.cloud_outlined, '联网 AI', cloud.enabled, (v) {
-                if (v) {
-                  configure();
-                } else {
-                  db.setOption('cloud', '0');
-                }
-              }),
+              if (iat.configured)
+                ListTile(
+                  leading: const Icon(Icons.key_outlined),
+                  title: const Text('讯飞密钥与每日上限'),
+                  subtitle: Text('今日已尝试 ${iat.used} / ${iat.limit} 次'),
+                  onTap: configureSpeech,
+                  trailing: TextButton(
+                    onPressed: removeSpeech,
+                    child: const Text('移除'),
+                  ),
+                ),
+              if (!iat.enabled)
+                toggle(
+                  Icons.mic_none_rounded,
+                  '优先使用系统识别',
+                  db.flag('system'),
+                  (v) async {
+                    if (v &&
+                        !await confirm(
+                          context,
+                          '使用系统语音服务？',
+                          '手机可能将音频传给系统语音服务商。仅本机模式始终使用内置离线识别。',
+                          '允许',
+                        )) {
+                      return;
+                    }
+                    await db.setOption('system', v ? '1' : '0');
+                  },
+                  note: '默认使用内置中文识别。系统识别启动失败时自动切回内置识别。',
+                ),
+            ],
+          ),
+        ),
+        title('理解与回答'),
+        panel(
+          Column(
+            children: [
+              toggle(
+                Icons.cloud_outlined,
+                '联网 AI',
+                cloud.configured,
+                (v) {
+                  if (v) {
+                    configure();
+                  } else {
+                    db.setOption('cloud', '0');
+                  }
+                },
+                note: db.flag('privacy') ? '隐私模式已暂停所有联网请求' : '使用阿里云百炼北京地域密钥',
+              ),
+              ListTile(
+                leading: const Icon(Icons.psychology_outlined, color: teal),
+                title: const Text('理解与识图模型'),
+                subtitle: Text(cloud.understanding.label),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => selectModel(answer: false),
+              ),
+              ListTile(
+                leading: const Icon(Icons.forum_outlined, color: teal),
+                title: const Text('回答模型'),
+                subtitle: Text(cloud.answering?.label ?? '本机回答'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => selectModel(answer: true),
+              ),
               if (cloud.key.isNotEmpty)
                 ListTile(
                   title: const Text('管理 API 密钥'),
                   subtitle: Text(db.flag('remember') ? '本机加密保存' : '仅本次使用'),
-                  onTap: () => configure(enable: cloud.enabled),
+                  onTap: () => configure(enable: cloud.configured),
                   trailing: TextButton(
                     onPressed: () async {
                       if (!await confirm(

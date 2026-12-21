@@ -7,6 +7,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Bundle
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -129,11 +131,21 @@ class MainActivity : FlutterActivity() {
             "home" -> reply.success(filesDir.absolutePath)
             "connect" -> {connected=true;reply.success(queued.toList());queued.clear()}
             "permission" -> voice.requestPermission(reply)
-            "listen" -> voice.listen(call.arguments as Boolean,reply)
+            "listen" -> {
+                val stream = (call.arguments as? Map<*, *>)?.get("stream") as? Int
+                voice.listen(call.arguments != false, reply, stream)
+            }
+            "online" -> {
+                val manager = getSystemService(ConnectivityManager::class.java)
+                val network = manager.getNetworkCapabilities(manager.activeNetwork)
+                reply.success(network?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true)
+            }
             "finish" -> {voice.stopInput();reply.success(null)}
             "cancel" -> {voice.cancel();reply.success(null)}
             "speak" -> voice.speak(call.arguments as String,reply)
             "loadKey" -> background(reply,"无法读取本机密钥"){vault.loadKey()}
+            "loadIat" -> background(reply, "无法读取讯飞密钥") { vault.loadKey("iat") }
+            "saveIat" -> background(reply, "无法保存讯飞密钥") { vault.saveKey(call.arguments as String, "iat"); null }
             "saveKey" -> background(reply,"无法保存本机密钥"){vault.saveKey(call.arguments as String);null}
             "matchPhotos" -> background(reply, "本机图片比对暂时不可用") {
                 photoMatcher.value.compare(

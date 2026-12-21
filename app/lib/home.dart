@@ -61,7 +61,8 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
   final turns = <_Turn>[];
   int page = 0;
   DateTime? date;
-  bool chat = false, busy = false, local = false;
+  bool chat = false, busy = false;
+  late bool local = db.flag('privacy');
   bool foreground = true;
   final entries = <Map>[];
   bool _opening = false;
@@ -77,6 +78,9 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
         case 'entry':
           entries.add(call.arguments as Map);
           _handleEntries();
+        case 'pcm':
+          final data = call.arguments as Map;
+          voice.audio(data['stream'] as int, data['bytes'] as Uint8List);
         case 'level':
           voice.updateLevel((call.arguments as num).toDouble());
         case 'ready':
@@ -175,8 +179,8 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     input.clear();
     busy = false;
     chat = false;
-    local = false;
-    voice.localOnly = false;
+    local = db.flag('privacy');
+    voice.localOnly = local;
   }
 
   void go(int index, {bool focus = false}) {
@@ -350,7 +354,11 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     final owner = assistant;
     bool current() => mounted && owner == assistant && (valid?.call() ?? true);
     final pending = owner.draft;
-    final only = (private ?? local) || pending?.local == true;
+    final only =
+        db.flag('privacy') ||
+        local ||
+        private == true ||
+        pending?.local == true;
     if (valid == null) {
       voice.end();
       keyboard.unfocus();
@@ -634,7 +642,13 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 5),
           Text(
-            '${cloud.enabled && !local ? '联网 AI' : '本机记忆'}  ·  语音播报已${voice.audible ? '开启' : '关闭'}',
+            '${local
+                ? '仅本机'
+                : voice.xunfei.enabled
+                ? voice.xunfei.status
+                : cloud.enabled
+                ? '联网 AI'
+                : '本机记忆'}  ·  语音播报已${voice.audible ? '开启' : '关闭'}',
             style: small,
             textAlign: TextAlign.center,
           ),
@@ -1298,7 +1312,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
           ),
           const Spacer(),
           TextButton.icon(
-            onPressed: busy
+            onPressed: busy || db.flag('privacy')
                 ? null
                 : () => setState(() {
                     local = !local;
@@ -1315,6 +1329,8 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                   ? '仅本机'
                   : cloud.enabled
                   ? '联网 AI'
+                  : voice.xunfei.enabled
+                  ? '讯飞优先'
                   : '本机处理',
             ),
           ),
@@ -1462,13 +1478,9 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                     ),
                   ),
                   if (voice.holding) const Text('松开发送，向上滑动取消', style: small),
-                  if (!voice.holding && voice.phase == Phase.listening)
-                    Text(
-                      voice.localOnly || !db.flag('system')
-                          ? '本机中文识别 · 请说话'
-                          : '请说话，停顿后自动提交',
-                      style: small,
-                    ),
+                  if (voice.phase == Phase.listening ||
+                      voice.phase == Phase.thinking)
+                    Text(voice.engine, style: small),
                   if (voice.paused) const Text('点继续接着聊，或改用打字', style: small),
                   if (voice.draft.isNotEmpty && voice.phase != Phase.reading)
                     Padding(

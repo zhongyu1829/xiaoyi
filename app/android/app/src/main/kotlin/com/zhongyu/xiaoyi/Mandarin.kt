@@ -12,6 +12,8 @@ import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -114,7 +116,8 @@ internal class OfflineMic(context: Context) {
 
     fun start(
         event: (String, Any?) -> Unit,
-        done: (String?, String?) -> Unit
+        done: (String?, String?) -> Unit,
+        stream: Int? = null
     ) {
         cancel()
         val turn = Turn()
@@ -138,13 +141,19 @@ internal class OfflineMic(context: Context) {
                 mic = open()
                 val deadline = SystemClock.elapsedRealtime() + 40000
                 while (!turn.stop && SystemClock.elapsedRealtime() < deadline) {
-                    val block = ShortArray(1600)
+                    val block = ShortArray(if (stream == null) 1600 else 640)
                     val count = mic.read(block, 0, block.size)
                     if (turn.cancelled) break
                     check(count > 0)
                     if (!turn.ready) {
                         turn.ready = true
                         dispatch { event("ready", null) }
+                    }
+                    if (stream != null) {
+                        // 40 ms of 16 kHz mono PCM, copied from the same input as Vosk.
+                        val bytes = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
+                        bytes.asShortBuffer().put(block, 0, count)
+                        dispatch { event("pcm", mapOf("stream" to stream, "bytes" to bytes.array())) }
                     }
                     var peak = 0
                     for (i in 0 until count) peak = maxOf(peak, abs(block[i].toInt()))
