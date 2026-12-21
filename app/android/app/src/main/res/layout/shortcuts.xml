@@ -1,0 +1,19 @@
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent" android:layout_height="match_parent" android:padding="5dp"
+    android:gravity="center" android:background="@drawable/widget_background" android:orientation="horizontal">
+    <TextView android:id="@+id/speak" android:layout_weight="1"
+        android:layout_width="0dp" android:layout_height="match_parent"
+        android:gravity="center" android:textSize="16sp" android:textStyle="bold"
+        android:background="?android:attr/selectableItemBackground"
+        android:textColor="#126451" android:text="说一句" />
+    <TextView android:id="@+id/photo" android:layout_weight="1"
+        android:layout_width="0dp" android:layout_height="match_parent"
+        android:gravity="center" android:textSize="16sp" android:textStyle="bold"
+        android:background="?android:attr/selectableItemBackground"
+        android:textColor="#126451" android:text="拍照" />
+    <TextView android:id="@+id/lookup" android:layout_weight="1"
+        android:layout_width="0dp" android:layout_height="match_parent"
+        android:gravity="center" android:textSize="16sp" android:textStyle="bold"
+        android:background="?android:attr/selectableItemBackground"
+        android:textColor="#126451" android:text="搜索" />
+</LinearLayout>

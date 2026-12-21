@@ -1,0 +1,3 @@
+# Local Android packages and personal backups
+/releases/
+*.xybackup

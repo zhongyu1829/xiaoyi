@@ -1,0 +1,531 @@
+import 'cloud.dart';
+import 'memory.dart';
+import 'store.dart';
+
+class Reply {
+  final String text;
+  final List<String> ids;
+  final bool changed, choose, failed, clarify;
+  const Reply(
+    this.text, {
+    this.ids = const [],
+    this.changed = false,
+    this.choose = false,
+    this.failed = false,
+    this.clarify = false,
+  });
+}
+
+typedef _Move = ({String name, String where, String holder});
+final _question = RegExp(
+  r'[？?]|什么|哪[个里儿天家]|在哪|放哪|多久|多少钱|多少|是谁|借给谁|找找|帮我找|找一下|有没有|几[个时次点]|[吗呢][。！ ]*$|是否|是不是|何时|谁拿|啥|怎么|有没|有无|还在|去哪|挪哪|到哪|收哪|谁借|查一下|记不记得',
+);
+final _money = RegExp(r'(\d{1,8}(?:\.\d{1,2})?)\s*(?:元|块)');
+final _place = RegExp(
+  r'^(.{1,30}?)(?:放在|放到了?|放进了?|放入|装进|装在|收进|收在|搬到|搬进|移到|移入|拿到了?|挪到|搁在|藏在|放回|放|在)(.+)$',
+);
+final _container = RegExp(
+  r'^(.*?)(?:的)?((?:蓝色?|红色?|黑色?|白色?|灰色?|黄色?|绿色?|通勤|小|大|透明)?(?:收纳盒|收纳箱|盒子|背包|书包|工具箱|旅行箱|行李箱|箱子|手提包|柜子|袋子))$',
+);
+String _trim(String x) =>
+    x.trim().replaceAll(RegExp(r'^[，。 、]+|[，。！!、 ]+$'), '');
+String _subject(String x) => _trim(x).replaceFirst(
+  RegExp(r'^(?:帮我|请|你|记住|记一下|记下|一下|我把|把|将|我的|我|今天|刚才|已经|刚刚|刚|，|：| )+'),
+  '',
+);
+String _dest(String x) =>
+    _trim(x).replaceFirst(RegExp(r'(?:里面|里边|里)?(?:去了|了|啦)?$'), '');
+String brief(String s, [int max = 24]) =>
+    s.runes.length <= max ? s : '${String.fromCharCodes(s.runes.take(max))}…';
+
+String noteTitle(String raw) {
+  final title = _subject(raw).split(RegExp(r'[，,。；;]|花了')).first.trim();
+  return brief(title.isEmpty ? raw : title);
+}
+
+DateTime eventDay(String t, DateTime now) {
+  if (t.contains('前天')) return now.subtract(const Duration(days: 2));
+  if (t.contains('昨天')) return now.subtract(const Duration(days: 1));
+  final week = RegExp(r'(上周|上星期|这周|本周)([一二三四五六日天])').firstMatch(t);
+  if (week != null) {
+    final target = '一二三四五六日'.indexOf(week[2]!.replaceAll('天', '日')) + 1;
+    return now.add(
+      Duration(days: target - now.weekday - (week[1]!.startsWith('上') ? 7 : 0)),
+    );
+  }
+  final date = RegExp(r'(?:(\d{4})年)?(\d{1,2})月(\d{1,2})[日号]').firstMatch(t);
+  if (date != null) {
+    final y = int.tryParse(date[1] ?? '') ?? now.year;
+    final m = int.parse(date[2]!), d = int.parse(date[3]!);
+    final result = DateTime(y, m, d);
+    if (result.month == m && result.day == d) return result;
+  }
+  return now;
+}
+
+int? amountIn(String s) {
+  final v = _money.firstMatch(s)?[1];
+  return v == null ? null : (double.parse(v) * 100).round();
+}
+
+class Assistant {
+  Assistant(this.store, this.cloud);
+  final MemoryStore store;
+  final Cloud cloud;
+  String focus = '';
+  Library get lib => store.library;
+  Memory? get current => lib.get(focus);
+  Reply _choices(List<Memory> rows) => Reply(
+    '有几条记录都符合，你指的是哪一个？',
+    ids: rows.map((e) => e.id).toList(),
+    choose: true,
+  );
+  Reply _say(String s, Memory m, {bool change = false}) {
+    focus = m.id;
+    return Reply(s, ids: [m.id], changed: change);
+  }
+
+  List<Memory> _named(String word) {
+    if (word.isEmpty || RegExp(r'^(它|这个|那个|这件|刚才那个|它们)$').hasMatch(word)) {
+      return current?.item != true ? [] : [current!];
+    }
+    final exact = lib.named(word);
+    if (exact.isNotEmpty) return exact;
+    return lib.ordered.where((m) => m.item && m.name.contains(word)).toList();
+  }
+
+  List<_Move> _parseMoves(String text) {
+    // A statement immediately after an unnamed photo may name the item and
+    // specify its location in the same breath.
+    if (current?.item == true && current?.name == '照片记忆') {
+      final spoken = RegExp(
+        r'^(?:这是|这个是|这叫|名字叫)([^，,。]{1,20}?)(?:[，,。 ]*(?:放在|放进|放到|在)(.+))?$',
+      ).firstMatch(_trim(text));
+      if (spoken != null) {
+        return [(name: spoken[1]!, where: _dest(spoken[2] ?? ''), holder: '')];
+      }
+    }
+    final result = <_Move>[];
+    for (final part
+        in text
+            .split(RegExp(r'[，,。；;]'))
+            .map(_subject)
+            .where((s) => s.isNotEmpty)) {
+      if (RegExp(
+        r'可能|大概|好像|忘了|不在|没放|没有|别放|不要|想把|准备|打算|计划|明天|假如|如果|应该|我要|不确定|别动',
+      ).hasMatch(text)) {
+        return [];
+      }
+      final loan = RegExp(r'^(.{1,25}?)借给了?(.{1,15}?)(?:了)?$').firstMatch(part);
+      final put = _place.firstMatch(part);
+      if (loan == null && put == null) continue;
+      final name = (loan ?? put)![1]!.replaceFirst(
+        RegExp(r'(?:已经|刚刚|刚才|现在|又|刚)$'),
+        '',
+      );
+      if (name.isEmpty ||
+          name.contains(RegExp(r'吃饭|我们|花了|去过|上次|发现|昨天|今天')) ||
+          name.endsWith('不')) {
+        continue;
+      }
+      final where = put == null ? '' : _dest(put[2]!);
+      if (loan == null &&
+          (where.isEmpty ||
+              where.contains(RegExp(r'吃|花了|遇到|买|去过|上班|工作|散步|不喜欢')))) {
+        continue;
+      }
+      for (final obj in name.split(RegExp('、|和|以及'))) {
+        if (obj.trim().isNotEmpty) {
+          result.add((name: obj.trim(), where: where, holder: loan?[2] ?? ''));
+        }
+      }
+    }
+    final more = RegExp(
+      r'^(?:放进了?|放到了?|放在|收进|移到|拿到|搬到)(.+)$',
+    ).firstMatch(_subject(text));
+    if (more != null) {
+      return [(name: '它', where: _dest(more[1]!), holder: '')];
+    }
+    return result;
+  }
+
+  Future<Reply> _placeItems(
+    String raw,
+    List<_Move> moves,
+    bool local,
+    String? chosen,
+  ) async {
+    final now = DateTime.now(), source = newId();
+    final rows = <Memory>[], containers = <Memory>[];
+    for (final action in moves) {
+      final namingPhoto =
+          current?.item == true &&
+          current?.name == '照片记忆' &&
+          RegExp(r'^(?:这是|这个是|这叫|名字叫)').hasMatch(raw) &&
+          moves.length == 1;
+      final targets = namingPhoto ? [current!] : _named(action.name);
+      final selected = targets.where((m) => m.id == chosen).firstOrNull;
+      if (selected == null && targets.length > 1) return _choices(targets);
+      final old = selected ?? targets.firstOrNull;
+      if (old == null &&
+          ['它', '这个', '那个', '这件', '刚才那个', '它们'].contains(action.name)) {
+        return const Reply('请说一下物品名称。');
+      }
+      final m =
+          old?.copy() ??
+          Memory(
+            name: action.name,
+            item: true,
+            raw: raw,
+            source: source,
+            created: now,
+          );
+      m.private = local || m.private;
+      if (namingPhoto) m.name = action.name;
+      if (action.holder.isNotEmpty) {
+        m.borrower = action.holder;
+      } else if (action.where.isNotEmpty) {
+        m.borrower = '';
+        m.place = action.where;
+        m.parent = '';
+        final container = _container.firstMatch(action.where);
+        final targetName = container?[2] ?? action.where;
+        final matches = [
+          ...lib.named(targetName),
+          ...containers.where((c) => c.name == targetName),
+        ];
+        if (matches.length > 1) throw MemoryError('有多个同名容器，请在物品详情中手动选择');
+        Memory? parent = matches.firstOrNull;
+        final prefix = (container?[1] ?? '').replaceFirst(RegExp('的\$'), '');
+        if (parent != null &&
+            prefix.isNotEmpty &&
+            lib.get(parent.id) != null &&
+            lib.location(parent) != prefix) {
+          throw MemoryError('容器位置和记录不符，请先确认「$targetName」的位置');
+        }
+        if (parent == null && container != null) {
+          parent = Memory(
+            name: targetName,
+            raw: raw,
+            created: now,
+            source: source,
+            private: local,
+            item: true,
+            place: prefix,
+          );
+          containers.add(parent);
+        }
+        if (parent != null) {
+          m.parent = parent.id;
+          m.place = '';
+        }
+      }
+      rows.add(m);
+    }
+    await store.save([...containers, ...rows]);
+    focus = rows.last.id;
+    final messages = rows.map(
+      (m) => m.borrower.isNotEmpty
+          ? '${m.name}已借给${m.borrower}'
+          : lib.location(m) == '待补位置'
+          ? m.name
+          : '${m.name}在${lib.location(m)}',
+    );
+    return Reply(
+      '记下了，${messages.join('，')}。',
+      ids: rows.map((e) => e.id).toList(),
+      changed: true,
+    );
+  }
+
+  List<Memory> _lookup(String text, List<String> keywords) {
+    final subject = _subject(text).replaceAll(RegExp('[？?。 ]'), '');
+    final items = lib.ordered
+        .where(
+          (m) =>
+              m.item &&
+              (subject.contains(m.name) ||
+                  m.aliases
+                      .split(RegExp('[、,， ]+'))
+                      .any((a) => a.isNotEmpty && subject.contains(a))),
+        )
+        .toList();
+    if (items.isNotEmpty) {
+      final longest = items
+          .map((m) => m.name.length)
+          .reduce((a, b) => a > b ? a : b);
+      return items.where((m) => m.name.length == longest).toList();
+    }
+    if (current != null &&
+        current!.parent.isNotEmpty &&
+        RegExp('盒子|箱子|容器').hasMatch(subject) &&
+        RegExp('里面|还有|有什么|有啥').hasMatch(subject)) {
+      return [lib.get(current!.parent)!];
+    }
+    if (current != null &&
+        RegExp('它|那顿|那个|之前|以前|他有|她有|这件|原来|刚才').hasMatch(subject)) {
+      return [current!];
+    }
+    final term = subject.replaceAll(
+      RegExp(
+        r'帮我找找?|找一下|请|最近|现在|有没有|到底|放[在到]?|在哪[里儿]?|哪里|哪儿|什么时候|是什么|在哪里|有什么|什么|怎么|花了|多少钱|上次|是不是|吗|了|呢|的|在哪个|有什么|要注意|里面|还有|之前|原来|里面有|有啥|有谁|忌口|哪家|叫什么|借给谁|吃饭|想找|那顿|记得|喜[欢爱]|多少',
+      ),
+      '',
+    );
+    if (term.length >= 2) {
+      final specific = _named(term);
+      if (specific.isNotEmpty) return specific;
+    }
+    final words = <String>{
+      if (term.length >= 2) term,
+      ...keywords.where((w) => w.trim().isNotEmpty),
+    };
+    final synonym = {
+      '保养': '机油',
+      '机油': '保养',
+      '显示器': '转接头',
+      '移动电源': '充电宝',
+      '火锅店': '火锅',
+    };
+    for (final e in synonym.entries) {
+      if (text.contains(e.key)) words.add(e.value);
+    }
+    // Chinese search without an external index. Prefer complete phrases to shared bigrams.
+    final scores = <String, int>{};
+    for (final m in lib.entries.values) {
+      final doc = '${m.name} ${m.aliases} ${lib.summary(m)} ${m.raw}'
+          .toLowerCase();
+      int score = 0;
+      for (final w in words) {
+        if (doc.contains(w.toLowerCase())) score += 10;
+      }
+      for (var i = 0; i + 1 < term.length; i++) {
+        if (doc.contains(term.substring(i, i + 2).toLowerCase())) score++;
+      }
+      if (score > 0) scores[m.id] = score;
+    }
+    final found = lib.ordered.where((m) => scores.containsKey(m.id)).toList()
+      ..sort((a, b) {
+        final diff = scores[b.id]! - scores[a.id]!;
+        return diff == 0 ? b.occurred.compareTo(a.occurred) : diff;
+      });
+    return found;
+  }
+
+  Reply _answer(String t, List<Memory> matches, String? chosen) {
+    if (matches.isEmpty) return const Reply('还没找到相关记录。可以换个名字或地点试试。');
+    final m = matches.where((m) => m.id == chosen).firstOrNull ?? matches.first;
+    if (chosen == null && m.item && matches.where((e) => e.item).length > 1) {
+      return _choices(matches);
+    }
+    if (m.item) {
+      if (RegExp('以前|之前|原来|原先|历史').hasMatch(t)) {
+        final h = m.history;
+        return _say(
+          h.length > 1 ? '之前在${h[h.length - 2].path}。' : '目前只记过一次位置。',
+          m,
+        );
+      }
+      if (RegExp(r'有什么|有啥|里面有|还有|装了|放了什么').hasMatch(t)) {
+        final inside = lib
+            .children(m.id)
+            .where((x) => x.borrower.isEmpty)
+            .toList();
+        focus = m.id;
+        return Reply(
+          inside.isEmpty
+              ? '没有记录里面还有什么。'
+              : '${m.name}里有${inside.map((e) => e.name).join('、')}。',
+          ids: [m.id, ...inside.map((e) => e.id)],
+        );
+      }
+      final loc = lib.location(m);
+      return _say(
+        m.borrower.isNotEmpty
+            ? '${m.name}上次借给了${m.borrower}，还没有归还记录。'
+            : loc == '待补位置'
+            ? '还没记录${m.name}的位置。'
+            : '${m.name}上次记录在 $loc。',
+        m,
+      );
+    }
+    if (RegExp('多少|费用|花了').hasMatch(t) && m.cents != null) {
+      return _say('${stamp(m.occurred, time: false)} 记录的金额是 ${m.amount}。', m);
+    }
+    final label = m.notes.isEmpty ? m.raw : m.notes;
+    final date = stamp(m.occurred, time: false);
+    return _say('$date 的记录，${brief(label, 125)}', m);
+  }
+
+  Future<Reply> turn(
+    String input, {
+    bool localOnly = false,
+    bool queryOnly = false,
+    bool saveNote = false,
+    String? chosen,
+    bool Function()? stillValid,
+    DateTime? clock,
+  }) async {
+    final raw = input.trim();
+    if (raw.isEmpty) return const Reply('没有听到内容，请再试一次。');
+    final initialRevision = store.revision;
+    final time = clock ?? DateTime.now();
+    bool valid() =>
+        (stillValid?.call() ?? true) && initialRevision == store.revision;
+    if (!valid()) return const Reply('已取消');
+    final query = !saveNote && (queryOnly || _question.hasMatch(raw));
+    final local =
+        localOnly ||
+        current?.private == true &&
+            RegExp('它|刚才|之前|那个|这件|那顿|上次|刚刚|这个|这张|他|她').hasMatch(raw) ||
+        lib.entries.values.any(
+          (m) =>
+              m.private &&
+              (raw.contains(m.name) ||
+                  m.aliases
+                      .split(RegExp('[、,， ]+'))
+                      .any((word) => word.isNotEmpty && raw.contains(word))),
+        );
+    if (!query && !saveNote) {
+      if (RegExp(r'^(?:刚才|我|上次)?(?:说错了?|记错了?|不对|更正)[，,。！ ]*$').hasMatch(raw)) {
+        final target = current;
+        return target == null
+            ? const Reply('请先选中要更正的记录。')
+            : Reply(
+                '要改成什么？可以说「改成${target.item ? '餐厅' : '286 元'}」，或点开记录更正。',
+                ids: [target.id],
+              );
+      }
+      final fix = RegExp(
+        r'^(?:刚才|我|上次)?(?:说错了?|记错了?|改成|更正为|不对)[，,。 ]*(?:是|应该是|改成)?(.+)$',
+      ).firstMatch(raw);
+      if (fix != null) {
+        final m = current?.copy();
+        if (m == null) return const Reply('请先选中需要更正的记录。');
+        final value = _trim(fix[1]!);
+        if (value.isEmpty) return const Reply('请说一下要更正的内容。');
+        if (m.item) {
+          m.place = _dest(value);
+          m.parent = '';
+          m.borrower = '';
+        } else {
+          final v = amountIn(value);
+          if (v != null) {
+            m.cents = v;
+            m.notes = m.notes.replaceFirst(_money, m.amount);
+            m.name = m.name.replaceFirst(_money, m.amount);
+          } else {
+            m.notes = value;
+          }
+          m.corrections.add('${stamp(time)}  $value');
+        }
+        m.private = m.private || local;
+        await store.save([m], correction: true);
+        return _say('已经更正。', m, change: true);
+      }
+      if (RegExp(r'还给我了|归还了|还回来了|还了$').hasMatch(raw)) {
+        final options = lib.ordered
+            .where(
+              (m) =>
+                  m.borrower.isNotEmpty &&
+                  (raw.contains(m.name) || m.id == focus),
+            )
+            .toList();
+        if (options.length > 1 && chosen == null) return _choices(options);
+        if (options.isNotEmpty) {
+          final m =
+              (options.where((m) => m.id == chosen).firstOrNull ??
+                      options.first)
+                  .copy()
+                ..borrower = ''
+                ..place = ''
+                ..parent = '';
+          await store.save([m]);
+          return _say('已归还，等你补充现在的位置。', m, change: true);
+        }
+      }
+      final moves = _parseMoves(raw);
+      if (moves.isNotEmpty) return _placeItems(raw, moves, local, chosen);
+      if ((_trim(raw).runes.length <= 3 ||
+              lib.named(_trim(raw)).isNotEmpty ||
+              RegExp('可能|大概|好像|忘了|不在|没放|假如|不确定').hasMatch(raw)) &&
+          !RegExp(r'记一下|记住|记下').hasMatch(raw)) {
+        return const Reply('想把这句话记下来，还是查找已有记忆？', clarify: true);
+      }
+    } else if (query) {
+      final results = _lookup(raw, []);
+      if (results.isNotEmpty) return _answer(raw, results, chosen);
+    }
+
+    Json fields = {};
+    bool failed = false;
+    if (!saveNote && !local && cloud.enabled) {
+      try {
+        fields = await cloud.understand(raw, localOnly: local);
+      } catch (_) {
+        failed = true;
+      }
+      if (!valid()) return const Reply('内容已变更，已停止处理。');
+    }
+    if (query || fields['query'] is List) {
+      final words = fields['query'] is List
+          ? (fields['query'] as List).whereType<String>().take(4).toList()
+          : <String>[];
+      if (failed) return const Reply('联网查询失败，本机没有找到对应记录。', failed: true);
+      return _answer(raw, _lookup(raw, words), chosen);
+    }
+    if (fields['items'] is List) {
+      final moves = <_Move>[];
+      for (final action in (fields['items'] as List).whereType<Json>().take(
+        8,
+      )) {
+        String text(String k) =>
+            action[k] is String ? (action[k] as String).trim() : '';
+        final n = text('name'), p = text('place'), h = text('borrower');
+        if (n.isNotEmpty &&
+            (p.isNotEmpty || h.isNotEmpty) &&
+            [n, p, h].every(raw.contains)) {
+          moves.add((name: n, where: p, holder: h));
+        }
+      }
+      if (moves.isNotEmpty) return _placeItems(raw, moves, local, chosen);
+    }
+    final m = Memory(
+      name: noteTitle(raw),
+      raw: raw,
+      created: time,
+      occurred: eventDay(raw, time),
+      cents: amountIn(raw),
+      notes: _trim(raw),
+      private: local,
+      pending: failed,
+    );
+    enrich(m, fields);
+    await store.save([m], at: time);
+    focus = m.id;
+    return Reply(
+      failed ? '原话已保存，联网整理未完成。' : '已记下，${m.name}。',
+      ids: [m.id],
+      changed: true,
+      failed: failed,
+    );
+  }
+
+  void enrich(Memory m, Json data) {
+    String? text(String key) =>
+        data[key] is String && (data[key] as String).trim().isNotEmpty
+        ? (data[key] as String).trim()
+        : null;
+    m.name = text('title') ?? m.name;
+    m.notes = text('notes') ?? m.notes;
+    m.aliases = text('tags') ?? m.aliases;
+    final amount = data['amount'];
+    if (m.cents == null &&
+        amount is num &&
+        amount.isFinite &&
+        amount >= 0 &&
+        m.raw.contains(amount.toString())) {
+      m.cents = (amount * 100).round();
+    }
+  }
+}

@@ -1,0 +1,202 @@
+import 'dart:async';
+import 'dart:io';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:xiaoyi/assistant.dart';
+import 'package:xiaoyi/cloud.dart';
+import 'package:xiaoyi/device.dart';
+import 'package:xiaoyi/main.dart';
+import 'package:xiaoyi/store.dart';
+import 'support.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  late Directory dir;
+  late MemoryStore db;
+  late VoiceSession voice;
+  late List<String> calls, submitted, alerts;
+  late Completer<String?> hearing;
+  late Completer<bool> speaking;
+  bool permission = true;
+  setUp(() async {
+    dir = await Directory.systemTemp.createTemp('xy-voice-');
+    db = await testStore(dir);
+    calls = [];
+    submitted = [];
+    alerts = [];
+    permission = true;
+    messenger.setMockMethodCallHandler(device, (call) async {
+      calls.add(call.method);
+      switch (call.method) {
+        case 'permission':
+          return permission;
+        case 'connect':
+          return [];
+        case 'listen':
+          hearing = Completer<String?>();
+          return hearing.future;
+        case 'speak':
+          speaking = Completer<bool>();
+          return speaking.future;
+        default:
+          return null;
+      }
+    });
+    voice = VoiceSession(db, (text, valid) async {
+      if (valid()) submitted.add(text);
+      return const Reply('已回答');
+    }, alerts.add);
+  });
+  tearDown(() async {
+    voice.dispose();
+    messenger.setMockMethodCallHandler(device, null);
+    await db.close();
+    await dir.delete(recursive: true);
+  });
+  Future<void> flush() => Future<void>.delayed(Duration.zero);
+  test(
+    'hold buffers a final result until release, then stops after one response',
+    () async {
+      voice.down(5, Duration.zero, 0);
+      await flush();
+      hearing.complete('耳机在哪');
+      await flush();
+      expect(submitted, isEmpty);
+      voice.up(5, const Duration(seconds: 1));
+      await flush();
+      expect(submitted, ['耳机在哪']);
+      expect(voice.phase, Phase.reading);
+      speaking.complete(true);
+      await flush();
+      expect(voice.active, isFalse);
+      expect(calls.where((c) => c == 'listen'), hasLength(1));
+    },
+  );
+  test(
+    'release signals finish. Swipe cancels and ignores late results',
+    () async {
+      voice.down(5, Duration.zero, 300);
+      await flush();
+      voice.up(5, const Duration(milliseconds: 350));
+      expect(calls, contains('finish'));
+      hearing.complete('钥匙在包里');
+      await flush();
+      speaking.complete(true);
+      await flush();
+      voice.down(6, Duration.zero, 300);
+      await flush();
+      voice.move(6, 201);
+      voice.up(6, const Duration(milliseconds: 440));
+      hearing.complete('不应保存');
+      await flush();
+      expect(submitted, ['钥匙在包里']);
+      expect(voice.active, isFalse);
+    },
+  );
+
+  test(
+    'tap waits for playback, pause and end invalidate old callbacks',
+    () async {
+      voice.down(1, Duration.zero, 0);
+      voice.up(1, const Duration(milliseconds: 57));
+      await flush();
+      expect(voice.continuous, isTrue);
+      hearing.complete('充电宝在哪？');
+      await flush();
+      expect(calls.where((c) => c == 'listen'), hasLength(1));
+      speaking.complete(true);
+      await flush();
+      expect(calls.where((c) => c == 'listen'), hasLength(2));
+      hearing.complete('它之前呢？');
+      await flush();
+      voice.end(pause: true);
+      speaking.complete(true);
+      await flush();
+      expect(voice.paused, isTrue);
+      expect(calls.where((c) => c == 'listen'), hasLength(2));
+      voice.resume();
+      await flush();
+      voice.end();
+      hearing.complete('切后台后不提交');
+      await flush();
+      expect(submitted, ['充电宝在哪？', '它之前呢？']);
+      expect(voice.active, isFalse);
+    },
+  );
+  test('empty transcript and permission denial never submit', () async {
+    voice.single();
+    await flush();
+    hearing.complete(' ');
+    await flush();
+    permission = false;
+    voice.single();
+    await flush();
+    expect(submitted, isEmpty);
+    expect(alerts.last, contains('权限'));
+    expect(calls.where((c) => c == 'listen'), hasLength(1));
+  });
+  testWidgets('past location in the reply and current location on the card', (
+    tester,
+  ) async {
+    final cloud = Cloud(db);
+    final bot = Assistant(db, cloud);
+    await tester.runAsync(() async {
+      await bot.turn('充电宝放在书房蓝盒子里');
+      await bot.turn('蓝盒子搬到卧室衣柜了');
+    });
+    await tester.pumpWidget(Xiaoyi(db, cloud));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('打字'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '充电宝之前在哪？');
+    await tester.pump();
+    await tester.tap(find.byTooltip('发送'));
+    await tester.pumpAndSettle();
+    expect(find.text('之前在书房 › 蓝盒子。'), findsOneWidget);
+    expect(find.text('最新位置 · 卧室衣柜 › 蓝盒子'), findsOneWidget);
+    await tester.tap(find.text('充电宝'));
+    await tester.pumpAndSettle();
+    expect(find.text('位置变化'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+  testWidgets(
+    'empty start, voice gesture and keyboard fallback on a small screen',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 680);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(Xiaoyi(db, Cloud(db)));
+      await tester.pumpAndSettle();
+      expect(find.text('想记点什么？'), findsOneWidget);
+      expect(db.library.entries, isEmpty);
+      expect(calls, ['connect']);
+      await tester.tap(find.byIcon(Icons.mic_none_rounded));
+      await tester.pumpAndSettle();
+      expect(find.text('连续对话'), findsOneWidget);
+      await tester.tap(find.text('结束对话'));
+      await tester.pumpAndSettle();
+      hearing.complete('should not submit');
+      await tester.tap(find.byTooltip('打字'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '我的钥匙在哪儿？');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('还没找到相关记录'), findsOneWidget);
+      expect(db.library.entries, isEmpty);
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('记忆'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '蓝盒子');
+      await tester.pumpAndSettle();
+      expect(find.text('没有找到，换个关键词试试'), findsOneWidget);
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      expect(find.text('联网 AI'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+}
