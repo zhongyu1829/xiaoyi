@@ -12,3 +12,5 @@ GeneratedPluginRegistrant.java
 key.properties
 **/*.keystore
 **/*.jks
+/app/src/main/assets/vosk-model-*.zip
+/app/src/androidTest/assets/mandarin-sample.wav

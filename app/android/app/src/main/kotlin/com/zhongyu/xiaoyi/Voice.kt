@@ -4,7 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.os.Build
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -19,10 +19,12 @@ import java.util.Locale
 /** One recognizer per turn so that late callbacks cannot finish another turn. */
 class Voice(private val activity: Activity, private val channel: MethodChannel) {
     private val main = Handler(Looper.getMainLooper())
+    private val offline = OfflineMic(activity)
     private var recognizer: SpeechRecognizer? = null
     private var waiting: MethodChannel.Result? = null
     private var permission: MethodChannel.Result? = null
     private var speaker: TextToSpeech? = null
+    private var player: MediaPlayer? = null
     private var speaking: MethodChannel.Result? = null
     private var currentUtterance = 0
     private var ttsReady = false
@@ -43,41 +45,61 @@ class Voice(private val activity: Activity, private val channel: MethodChannel) 
     }
 
     private fun finish(value: String?, error: String? = null) {
+        offline.cancel()
         val pending = waiting
         waiting = null
         val old = recognizer
         recognizer = null
-        old?.destroy()
+        runCatching { old?.destroy() }
         if (error != null) pending?.error("speech", error, null) else pending?.success(value)
     }
 
     fun listen(local: Boolean, reply: MethodChannel.Result) {
         cancel()
         waiting = reply
+        if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            finish(null, "未获得麦克风权限，请在系统设置中允许录音")
+            return
+        }
+        fun startOffline() {
+            if (waiting !== reply) return
+            val old = recognizer
+            recognizer = null
+            runCatching { old?.cancel(); old?.destroy() }
+            offline.start({ kind, data -> channel.invokeMethod(kind, data) }, ::finish)
+        }
+        if (local) {
+            startOffline()
+            return
+        }
         try {
-            val device = Build.VERSION.SDK_INT >= 31 && SpeechRecognizer.isOnDeviceRecognitionAvailable(activity)
-            if (local && !device) {
-                finish(null,"当前设备没有可用的离线识别，请用键盘或在设置中允许系统语音服务")
+            if (!SpeechRecognizer.isRecognitionAvailable(activity)) {
+                startOffline()
                 return
             }
-            if (!local && !SpeechRecognizer.isRecognitionAvailable(activity)) {
-                finish(null,"手机没有可用的语音识别服务，可以用输入法的麦克风")
-                return
-            }
-            val engine = if (local && Build.VERSION.SDK_INT >= 31)
-                SpeechRecognizer.createOnDeviceSpeechRecognizer(activity)
-            else SpeechRecognizer.createSpeechRecognizer(activity)
+            val engine = SpeechRecognizer.createSpeechRecognizer(activity)
+            var ready = false
             recognizer = engine
             engine.setRecognitionListener(object: RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
-                    if (engine === recognizer) channel.invokeMethod("ready", null)
+                    if (engine === recognizer) {
+                        ready = true
+                        channel.invokeMethod("ready", null)
+                    }
                 }
-                override fun onBeginningOfSpeech() {}
+                override fun onBeginningOfSpeech() {
+                    if (!ready) onReadyForSpeech(null)
+                }
                 override fun onEndOfSpeech() {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEvent(eventType: Int, params: Bundle?) {}
-                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onRmsChanged(rmsdB: Float) {
+                    if (engine === recognizer && ready) {
+                        channel.invokeMethod("level", (rmsdB / 12.0).coerceIn(0.0, 1.0))
+                    }
+                }
                 override fun onPartialResults(partial: Bundle?) {
+                    if (!ready) onReadyForSpeech(null)
                     if (engine === recognizer) channel.invokeMethod("partial", text(partial))
                 }
                 private fun text(bundle: Bundle?) =
@@ -88,11 +110,14 @@ class Voice(private val activity: Activity, private val channel: MethodChannel) 
                 }
                 override fun onError(error: Int) {
                     if (engine !== recognizer) return
+                    if (!ready || error == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ||
+                        error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED) {
+                        startOffline()
+                        return
+                    }
                     when (error) {
                         SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> finish("")
                         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> finish(null,"没有麦克风权限，可改用打字")
-                        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE,
-                        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> finish(null,"中文识别不可用，请在手机语音设置中下载中文包")
                         else -> finish(null,"语音服务暂不可用（$error），可改用键盘输入")
                     }
                 }
@@ -104,11 +129,15 @@ class Voice(private val activity: Activity, private val channel: MethodChannel) 
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                 putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, local)
             })
-            main.postDelayed({ if (engine === recognizer) finish(null, "听写超时，请重新开始") }, 60000)
-        } catch (_: Exception) { finish(null,"语音服务启动失败，请检查权限或使用键盘") }
+            main.postDelayed({
+                if (engine === recognizer && !ready) startOffline()
+            }, 2000)
+            main.postDelayed({ if (engine === recognizer) finish(null, "听写超时，请重新开始") }, 40000)
+        } catch (_: Exception) { startOffline() }
     }
 
     fun stopInput() {
+        offline.stop()
         val engine = recognizer ?: return
         engine.stopListening()
         main.postDelayed({ if (engine === recognizer) finish("") }, 6500)
@@ -117,18 +146,45 @@ class Voice(private val activity: Activity, private val channel: MethodChannel) 
     private fun spoken(id: String?, success: Boolean) {
         main.post {
             if (currentUtterance.toString() == id) {
+                player?.release()
+                player = null
                 speaking?.success(success)
                 speaking = null
             }
         }
     }
+
+    // Limited, bundled prompts for devices with no offline Mandarin TTS voice.
+    // Variable details (such as names and locations) stay in the on-screen reply.
+    private fun prompt(text: String, id: String) {
+        if (id != currentUtterance.toString() || speaking == null || player != null) return
+        val clip = when {
+            text.startsWith("收到照片了") -> R.raw.ask_photo
+            text.startsWith("已保存。你准备") -> R.raw.saved_place
+            text.contains("这件东西叫什么") -> R.raw.ask_name
+            text.contains("准备把") && text.contains("放在哪里") -> R.raw.ask_place
+            text.contains("还要补充什么") -> R.raw.ask_confirm
+            text.startsWith("记下了") || text.startsWith("已记下") -> R.raw.saved
+            text.startsWith("我在。") -> R.raw.greeting
+            text.startsWith("还没找到相关记录") -> R.raw.no_match
+            else -> { spoken(id, false); return }
+        }
+        try {
+            val audio = requireNotNull(MediaPlayer.create(activity, clip))
+            player = audio
+            audio.setOnCompletionListener { spoken(id, true) }
+            audio.setOnErrorListener { _, _, _ -> spoken(id, false); true }
+            audio.start()
+        } catch (_: Exception) { spoken(id, false) }
+    }
+
     fun speak(text: String, result: MethodChannel.Result) {
         cancel()
         val id = currentUtterance.toString()
         speaking = result
         fun start() {
             val tts = speaker
-            if (id != currentUtterance.toString() || speaking == null) return
+            if (id != currentUtterance.toString() || speaking == null || player != null) return
             try {
                 if (tts != null && ttsReady) {
                     val voice = tts.voices?.filter {
@@ -140,35 +196,42 @@ class Voice(private val activity: Activity, private val channel: MethodChannel) 
                             override fun onStart(utteranceId: String?) {}
                             override fun onDone(utteranceId: String?) = spoken(utteranceId,true)
                             @Deprecated("Android fallback")
-                            override fun onError(utteranceId: String?) = spoken(utteranceId,false)
+                            override fun onError(utteranceId: String?) {
+                                if (utteranceId == id) main.post { prompt(text, id) }
+                            }
                         })
                         if (tts.speak(text,TextToSpeech.QUEUE_FLUSH,null,id)==TextToSpeech.SUCCESS) return
                     }
                 }
             } catch (_: Exception) { /* captions remain visible */ }
-            spoken(id,false)
+            prompt(text, id)
         }
         if (ttsReady) start() else {
             speaker?.shutdown()
-            speaker = TextToSpeech(activity) { status ->
-                main.post {
-                    if (id == currentUtterance.toString()) {
-                        ttsReady = status == TextToSpeech.SUCCESS
-                        start()
+            try {
+                speaker = TextToSpeech(activity) { status ->
+                    main.post {
+                        if (id == currentUtterance.toString()) {
+                            ttsReady = status == TextToSpeech.SUCCESS
+                            start()
+                        }
                     }
                 }
-            }
+                main.postDelayed({ if (!ttsReady) prompt(text, id) }, 1800)
+            } catch (_: Exception) { prompt(text, id) }
         }
         main.postDelayed({
             if (speaking!=null && id==currentUtterance.toString()) {
                 speaker?.stop()
                 spoken(id,false)
             }
-        }, 40000)
+        }, 23000)
     }
 
     fun cancel() {
         currentUtterance++
+        player?.release()
+        player = null
         speaking?.success(false)
         speaking = null
         speaker?.stop()
@@ -177,6 +240,7 @@ class Voice(private val activity: Activity, private val channel: MethodChannel) 
 
     fun dispose() {
         cancel()
+        offline.dispose()
         speaker?.shutdown()
         main.removeCallbacksAndMessages(null)
     }

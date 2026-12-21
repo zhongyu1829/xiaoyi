@@ -20,9 +20,116 @@ void main() {
     bot = Assistant(db, Cloud(db));
   });
   tearDown(() async {
+    await bot.close();
     await db.close();
     await dir.delete(recursive: true);
   });
+
+  Future<File> photo() =>
+      File('${dir.path}/xy-photo-${newId()}.jpg').writeAsBytes([1, 2, 3]);
+
+  test(
+    'photo, spoken location, name and description form just one record',
+    () async {
+      final tmp = await photo();
+      final reply = bot.attach(tmp.path, localOnly: true);
+      expect(reply.text, contains('放在哪里'));
+      expect((await bot.turn('冰箱上')).text, contains('叫什么'));
+      expect((await bot.turn('我的手机')).text, contains('保存'));
+      await bot.turn('备注黑色的');
+      expect(db.library.ordered, isEmpty);
+      expect((await bot.turn('保存')).changed, isTrue);
+      final item = one('手机');
+      expect(item.place, '冰箱上');
+      expect(item.private, isTrue);
+      expect(item.notes, contains('黑色的'));
+      expect(await db.file(item.photos.single).readAsBytes(), [1, 2, 3]);
+      expect(bot.draft, isNull);
+      await bot.turn('保存');
+      expect(db.library.ordered, hasLength(1));
+    },
+  );
+
+  test('a single spoken sentence can complete an unnamed photo', () async {
+    bot.attach((await photo()).path);
+    await bot.turn('这是转接头，放在书房蓝盒子里。');
+    expect(bot.draft?.name, '转接头');
+    expect(bot.draft?.place, '书房蓝盒子');
+    await bot.turn('帮我保存吧');
+    expect(one('转接头').photos, hasLength(1));
+    expect(db.library.location(one('转接头')), '书房 › 蓝盒子');
+    await db.undo();
+    expect(db.library.ordered, isEmpty);
+  });
+
+  test(
+    'a text-first item can be completed by voice or camera without duplicate notes',
+    () async {
+      expect((await bot.turn('你好')).text, startsWith('我在'));
+      expect((await bot.turn('我的充电宝')).text, contains('放在哪里'));
+      bot.attach((await photo()).path);
+      await bot.turn('放在玄关第二个抽屉里');
+      await bot.turn('记下');
+      await bot.turn('补充一下白色的');
+      expect(db.library.ordered.single.name, '充电宝');
+      expect(db.library.ordered.single.place, '玄关第二个抽屉');
+      expect(db.library.ordered.single.notes, '白色的');
+      expect(one('充电宝').photos, hasLength(1));
+    },
+  );
+
+  test(
+    'exit discards photos, transcript and pronouns but preserves confirmed items',
+    () async {
+      await bot.turn('我的手机放在冰箱上');
+      final tmp = await photo();
+      bot.attach(tmp.path);
+      await bot.turn('这是电脑');
+      await bot.close();
+      expect(bot.focus, isEmpty);
+      expect(bot.draft, isNull);
+      expect(await tmp.exists(), isFalse);
+      bot = Assistant(db, Cloud(db));
+      await bot.turn('放在桌上');
+      expect(db.library.ordered.single.place, '冰箱上');
+      expect((await bot.turn('手机在哪')).text, contains('冰箱上'));
+    },
+  );
+
+  test(
+    'explicit photo-only save and subsequent updates preserve the same photo',
+    () async {
+      bot.attach((await photo()).path);
+      await bot.turn('只存照片');
+      final id = bot.focus;
+      expect(bot.current!.photos, hasLength(1));
+      await bot.turn('这是手机，放在冰箱上');
+      expect(db.library.ordered.single.id, id);
+      expect(one('手机').place, '冰箱上');
+    },
+  );
+
+  test(
+    'late cloud response cannot create a note after leaving the conversation',
+    () async {
+      final job = Completer<Json>();
+      final remote = Cloud(db, transport: (k, v) => job.future)
+        ..key = 'fixture';
+      await db.setOption('cloud', '1');
+      bot = Assistant(db, remote);
+      final request = bot.turn('下午和小林一起逛公园');
+      bot.close();
+      job.complete({
+        'choices': [
+          {
+            'message': {'content': '{"title":"逛公园"}'},
+          },
+        ],
+      });
+      await request;
+      expect(db.library.ordered, isEmpty);
+    },
+  );
 
   test('nested location snapshots, correction, undo and restart', () async {
     await bot.turn('我把充电宝放在书房蓝盒子里');

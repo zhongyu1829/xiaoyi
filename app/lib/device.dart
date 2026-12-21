@@ -16,7 +16,7 @@ String failure(Object e) {
   return '操作未完成，请检查权限和可用空间后重试';
 }
 
-enum Phase { idle, preparing, listening, thinking, reading, paused }
+enum Phase { idle, permission, preparing, listening, thinking, reading, paused }
 
 /// The press and the recognizer finish independently. Never submit a partial
 /// transcript, and wait for the finger to lift even if speech recognition ends.
@@ -28,6 +28,9 @@ class VoiceSession extends ChangeNotifier {
   Phase phase = Phase.idle;
   bool continuous = false, dragCancel = false, holding = false;
   String draft = '';
+  double level = 0;
+  Timer? _startGuard;
+  bool _prompting = false;
   bool get active => phase != Phase.idle;
   bool get paused => phase == Phase.paused;
   bool get audible => store.flag('speak', true);
@@ -47,7 +50,47 @@ class VoiceSession extends ChangeNotifier {
   void event(String kind, String? text) {
     if (!_listening) return;
     if (kind == 'partial') draft = text ?? '';
-    if (kind == 'ready' || kind == 'partial') _set(Phase.listening);
+    if (kind == 'ready' || kind == 'partial') {
+      if (phase == Phase.preparing) {
+        _startGuard?.cancel();
+        _startGuard = Timer(const Duration(seconds: 50), () {
+          if (!_listening) return;
+          end(pause: continuous);
+          notice('听写超时，请重新开始');
+        });
+      }
+      _set(Phase.listening);
+    }
+  }
+
+  void updateLevel(double value) {
+    if (!_listening || phase != Phase.listening) return;
+    level = (level * .35 + value * .65).clamp(0.0, 1.0);
+    notifyListeners();
+  }
+
+  Future<void> prompt(String text) async {
+    if (active || !audible) return;
+    stopPrompt();
+    _prompting = true;
+    final id = ++_epoch;
+    try {
+      final ok = await device
+          .invokeMethod<bool>('speak', text)
+          .timeout(const Duration(seconds: 15), onTimeout: () => false);
+      if (id == _epoch && ok != true) notice('未找到离线中文音色，问题已显示在对话里');
+    } catch (_) {
+      if (id == _epoch) notice('朗读暂不可用，可以看文字提示回答');
+    } finally {
+      if (id == _epoch) _prompting = false;
+    }
+  }
+
+  void stopPrompt() {
+    if (!_prompting) return;
+    _prompting = false;
+    ++_epoch;
+    unawaited(device.invokeMethod<void>('cancel'));
   }
 
   void down(int id, Duration time, double y) {
@@ -111,7 +154,10 @@ class VoiceSession extends ChangeNotifier {
   }
 
   void end({bool pause = false}) {
+    stopPrompt();
     if (!active) return;
+    _startGuard?.cancel();
+    level = 0;
     ++_epoch;
     _listening = false;
     _lift();
@@ -122,12 +168,15 @@ class VoiceSession extends ChangeNotifier {
   }
 
   Future<void> _run() async {
+    stopPrompt();
     final id = ++_epoch;
     final startedDown = holding;
     bool valid() => id == _epoch;
-    _set(Phase.preparing);
+    _set(Phase.permission);
     try {
-      final granted = await device.invokeMethod<bool>('permission');
+      final granted = await device
+          .invokeMethod<bool>('permission')
+          .timeout(const Duration(seconds: 20), onTimeout: () => false);
       if (!valid()) return;
       if (granted != true) throw MemoryError('未获得麦克风权限，可以改用键盘输入');
       if (startedDown && !continuous && !holding) {
@@ -135,13 +184,20 @@ class VoiceSession extends ChangeNotifier {
       }
       do {
         draft = '';
+        level = 0;
         _set(Phase.preparing);
         _listening = true;
+        _startGuard = Timer(const Duration(seconds: 7), () {
+          if (!valid() || !_listening || phase != Phase.preparing) return;
+          end(pause: continuous);
+          notice('麦克风没有响应，请检查录音权限后重试，也可改用打字');
+        });
         final result = await device.invokeMethod<String>(
           'listen',
           localOnly || !store.flag('system'),
         );
         if (!valid()) return;
+        _startGuard?.cancel();
         _listening = false;
         if (result == null) break;
         draft = result.trim();
@@ -158,10 +214,12 @@ class VoiceSession extends ChangeNotifier {
         if (!valid()) return;
         if (audible) {
           _set(Phase.reading);
-          final ok = await device.invokeMethod<bool>(
-            'speak',
-            brief(reply.text, 120).replaceAll(' › ', '的'),
-          );
+          final ok = await device
+              .invokeMethod<bool>(
+                'speak',
+                brief(reply.text, 120).replaceAll(' › ', '的'),
+              )
+              .timeout(const Duration(seconds: 25), onTimeout: () => false);
           if (!valid()) return;
           if (ok != true && audible) notice('手机暂无可用的离线中文朗读，已显示文字回复');
         }
@@ -176,6 +234,8 @@ class VoiceSession extends ChangeNotifier {
 
   @override
   void dispose() {
+    _startGuard?.cancel();
+    stopPrompt();
     ++_epoch;
     _lift();
     if (active) unawaited(device.invokeMethod<void>('cancel'));

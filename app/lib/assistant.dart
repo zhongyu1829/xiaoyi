@@ -1,6 +1,10 @@
+import 'dart:io';
+import 'package:path/path.dart' as p;
 import 'cloud.dart';
 import 'memory.dart';
 import 'store.dart';
+
+part 'draft.dart';
 
 class Reply {
   final String text;
@@ -73,6 +77,101 @@ class Assistant {
   final MemoryStore store;
   final Cloud cloud;
   String focus = '';
+  ItemDraft? draft;
+  bool _closed = false;
+  bool _savingDraft = false;
+  bool _awaitingPlace = false;
+
+  /// Scope temporary photos, follow-up answers and pronouns to one visit.
+  Future<void> close() {
+    _closed = true;
+    focus = '';
+    return _discard();
+  }
+
+  Future<void> _discard() {
+    final previous = draft;
+    draft = null;
+    _awaitingPlace = false;
+    return previous?.discard() ?? Future<void>.value();
+  }
+
+  Reply attach(String photo, {bool localOnly = false, bool append = false}) {
+    final existing = append ? current : null;
+    final pending = draft ??= ItemDraft(
+      base: existing?.item == true ? existing : null,
+    );
+    pending.local = pending.local || localOnly;
+    pending.photos.add(photo);
+    return Reply(pending.prompt(photo: true));
+  }
+
+  Reply afterEditor(Memory row) {
+    focus = row.id;
+    _awaitingPlace = row.item && lib.location(row) == '待补位置';
+    return Reply(
+      _awaitingPlace ? '已保存。你准备把它放在哪里？' : '记下了，可以接着补充或提问。',
+      ids: [row.id],
+      changed: true,
+    );
+  }
+
+  Future<Reply> _saveDraft(ItemDraft pending, bool Function() valid) async {
+    if (_savingDraft) return const Reply('正在保存。');
+    _savingDraft = true;
+    final copies = <File>[];
+    var committed = false;
+    try {
+      final base = pending.base;
+      if (base != null && lib.get(base.id) != base) {
+        throw MemoryError('原记录已改变，请重新打开。');
+      }
+      final m =
+          base?.copy() ??
+          Memory(
+            name: '',
+            item: true,
+            created: DateTime.now(),
+            raw: pending.source.join('\n'),
+          );
+      m.name = pending.name.isEmpty ? '照片记忆' : pending.name;
+      m.private = pending.local;
+      m.notes = pending.notes;
+      for (final path in pending.photos) {
+        final name = '${newId()}.jpg';
+        final file = store.file(name);
+        copies.add(file);
+        await File(path).copy(file.path);
+        m.photos.add(name);
+      }
+      if (!valid() || pending != draft) return const Reply('已取消');
+      final reply = await _placeItems(
+        m.raw,
+        [(name: m.name, where: pending.place, holder: '')],
+        m.private,
+        null,
+        prepared: m,
+      );
+      committed = reply.changed;
+      if (committed) {
+        await _discard();
+        _awaitingPlace = lib.location(current!) == '待补位置';
+      }
+      return reply;
+    } finally {
+      _savingDraft = false;
+      if (!committed) {
+        for (final f in copies) {
+          try {
+            await f.delete();
+          } on FileSystemException {
+            /* next startup also removes unused photos */
+          }
+        }
+      }
+    }
+  }
+
   Library get lib => store.library;
   Memory? get current => lib.get(focus);
   Reply _choices(List<Memory> rows) => Reply(
@@ -153,8 +252,9 @@ class Assistant {
     String raw,
     List<_Move> moves,
     bool local,
-    String? chosen,
-  ) async {
+    String? chosen, {
+    Memory? prepared,
+  }) async {
     final now = DateTime.now(), source = newId();
     final rows = <Memory>[], containers = <Memory>[];
     for (final action in moves) {
@@ -163,7 +263,11 @@ class Assistant {
           current?.name == '照片记忆' &&
           RegExp(r'^(?:这是|这个是|这叫|名字叫)').hasMatch(raw) &&
           moves.length == 1;
-      final targets = namingPhoto ? [current!] : _named(action.name);
+      final targets = prepared != null
+          ? [prepared]
+          : namingPhoto
+          ? [current!]
+          : _named(action.name);
       final selected = targets.where((m) => m.id == chosen).firstOrNull;
       if (selected == null && targets.length > 1) return _choices(targets);
       final old = selected ?? targets.firstOrNull;
@@ -181,7 +285,7 @@ class Assistant {
             created: now,
           );
       m.private = local || m.private;
-      if (namingPhoto) m.name = action.name;
+      if (namingPhoto && prepared == null) m.name = action.name;
       if (action.holder.isNotEmpty) {
         m.borrower = action.holder;
       } else if (action.where.isNotEmpty) {
@@ -371,7 +475,9 @@ class Assistant {
     final initialRevision = store.revision;
     final time = clock ?? DateTime.now();
     bool valid() =>
-        (stillValid?.call() ?? true) && initialRevision == store.revision;
+        !_closed &&
+        (stillValid?.call() ?? true) &&
+        initialRevision == store.revision;
     if (!valid()) return const Reply('已取消');
     final query = !saveNote && (queryOnly || _question.hasMatch(raw));
     final local =
@@ -387,6 +493,58 @@ class Assistant {
                       .any((word) => word.isNotEmpty && raw.contains(word))),
         );
     if (!query && !saveNote) {
+      final spoken = _trim(raw);
+      if (RegExp(
+        r'^(?:你好|您好|嗨|哈喽|小忆|小易|小艺|你好小忆|在吗|在么|hello|hi)[啊呀！!]*$',
+        caseSensitive: false,
+      ).hasMatch(spoken)) {
+        return Reply(draft?.prompt() ?? '我在。你想记点什么，还是找一件东西？');
+      }
+      if (RegExp(r'^(谢谢你?|好的谢谢|辛苦了|再见)$').hasMatch(spoken)) {
+        return const Reply('不客气。');
+      }
+      final pending = draft;
+      if (pending != null) {
+        pending.local = pending.local || local;
+        if (RegExp(r'^(取消|取消记录|不要了|不记了|放弃|丢弃)$').hasMatch(spoken)) {
+          await _discard();
+          return const Reply('已放弃草稿。');
+        }
+        if (RegExp(
+          r'^(?:请|帮我|直接|先|就这样|就这样吧|可以)?(?:记下|记住|保存|存下|存好|存起来|确认保存|只存照片|就这样|就这些)(?:来|了|吧|就行|就好|一下)?$',
+        ).hasMatch(spoken)) {
+          return _saveDraft(pending, valid);
+        }
+        return pending.answer(spoken);
+      }
+      if (RegExp(r'^(保存|确认保存|保存吧|就这样|记下|记下吧)$').hasMatch(spoken)) {
+        return Reply(current == null ? '还没有待保存的内容。' : '这条记录已经保存了。');
+      }
+      final focused = current;
+      final extra = RegExp(
+        r'^(?:备注(?:一下|为|是)?|补充(?:一下|说明)?|再加一句|它的颜色是|它是|颜色是|型号是)[，,：: ]*(.+)$',
+      ).firstMatch(spoken);
+      if (focused != null && extra != null && !_place.hasMatch(spoken)) {
+        final row = focused.copy()..private = focused.private || local;
+        row.notes = [if (row.notes.isNotEmpty) row.notes, extra[1]!].join('\n');
+        await store.save([row]);
+        return _say('已经补充到「${brief(row.name, 16)}」。', row, change: true);
+      }
+      if (_awaitingPlace &&
+          focused?.item == true &&
+          !_place.hasMatch(spoken) &&
+          !spoken.startsWith('这是')) {
+        _awaitingPlace = false;
+        final place = ItemDraft.stripLocation(spoken);
+        if (place.isNotEmpty) {
+          return _placeItems(
+            raw,
+            [(name: '它', where: place, holder: '')],
+            local,
+            focus,
+          );
+        }
+      }
       if (RegExp(r'^(?:刚才|我|上次)?(?:说错了?|记错了?|不对|更正)[，,。！ ]*$').hasMatch(raw)) {
         final target = current;
         return target == null
@@ -445,7 +603,30 @@ class Assistant {
         }
       }
       final moves = _parseMoves(raw);
-      if (moves.isNotEmpty) return _placeItems(raw, moves, local, chosen);
+      if (moves.isNotEmpty) {
+        _awaitingPlace = false;
+        if (current?.item != true &&
+            moves.length == 1 &&
+            moves.first.name == '它' &&
+            moves.first.where.isNotEmpty) {
+          final start = ItemDraft()
+            ..place = moves.first.where
+            ..local = local;
+          start.source.add(raw);
+          draft = start;
+          return Reply(start.prompt());
+        }
+        return _placeItems(raw, moves, local, chosen);
+      }
+      final itemName = ItemDraft.possibleName(spoken);
+      if (itemName != null && lib.named(spoken).isEmpty) {
+        final start = ItemDraft()
+          ..name = itemName
+          ..local = local;
+        start.source.add(raw);
+        draft = start;
+        return Reply(start.prompt());
+      }
       if ((_trim(raw).runes.length <= 3 ||
               lib.named(_trim(raw)).isNotEmpty ||
               RegExp('可能|大概|好像|忘了|不在|没放|假如|不确定').hasMatch(raw)) &&

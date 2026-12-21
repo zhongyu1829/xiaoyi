@@ -295,25 +295,25 @@ class _SettingsState extends State<Settings> {
                 '语音播报',
                 db.flag('speak', true),
                 (v) => db.setOption('speak', v ? '1' : '0'),
-                note: '只用离线中文音色，文字提问默认静音',
+                note: '优先用手机离线中文音色。缺少音色时只朗读常用提示，打字默认静音',
               ),
               toggle(
                 Icons.mic_none_rounded,
-                '允许系统联网识别',
+                '优先使用系统识别',
                 db.flag('system'),
                 (v) async {
                   if (v &&
                       !await confirm(
                         context,
                         '使用系统语音服务？',
-                        '手机可能将音频传给系统语音服务商。仅本机模式仍要求离线识别。',
+                        '手机可能将音频传给系统语音服务商。仅本机模式始终使用内置离线识别。',
                         '允许',
                       )) {
                     return;
                   }
                   await db.setOption('system', v ? '1' : '0');
                 },
-                note: '默认仅使用手机离线识别',
+                note: '默认使用内置中文识别。系统识别启动失败时自动切回内置识别。',
               ),
               toggle(Icons.cloud_outlined, '联网 AI', cloud.enabled, (v) {
                 if (v) {

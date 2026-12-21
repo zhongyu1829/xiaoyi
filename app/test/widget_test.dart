@@ -162,6 +162,62 @@ void main() {
     expect(tester.takeException(), isNull);
   });
   testWidgets(
+    'voice and keyboard share one draft until the user leaves the page',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 680);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(Xiaoyi(db, Cloud(db)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('打字'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '我的手机');
+      await tester.pump();
+      await tester.tap(find.byTooltip('发送'));
+      await tester.pumpAndSettle();
+      expect(find.text('待保存'), findsOneWidget);
+      expect(find.textContaining('准备把手机放在哪里'), findsOneWidget);
+      await tester.tap(find.byIcon(Icons.mic_none_rounded));
+      await tester.pumpAndSettle();
+      hearing.complete('冰箱上');
+      await tester.pumpAndSettle();
+      expect(find.text('冰箱上'), findsWidgets);
+      expect(find.text('正在回答'), findsOneWidget);
+      speaking.complete(true);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('改用打字'));
+      await tester.pumpAndSettle();
+      expect(find.text('手机'), findsOneWidget);
+      expect(find.text('待保存'), findsOneWidget);
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('打字'));
+      await tester.pumpAndSettle();
+      expect(find.text('手机'), findsNothing);
+      expect(find.text('待保存'), findsNothing);
+      expect(find.textContaining('冰箱上'), findsNothing);
+      expect(db.library.ordered, isEmpty);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'a nonresponsive engine cannot stay preparing or submit a late result',
+    (tester) async {
+      voice.down(1, Duration.zero, 50);
+      voice.up(1, const Duration(milliseconds: 12));
+      await tester.pump();
+      expect(voice.phase, Phase.preparing);
+      await tester.pump(const Duration(seconds: 8));
+      expect(voice.paused, isTrue);
+      expect(calls.last, 'cancel');
+      expect(alerts.last, contains('没有响应'));
+      hearing.complete('无效结果');
+      await tester.pump();
+      expect(submitted, isEmpty);
+    },
+  );
+  testWidgets(
     'empty start, voice gesture and keyboard fallback on a small screen',
     (tester) async {
       tester.view.physicalSize = const Size(360, 680);

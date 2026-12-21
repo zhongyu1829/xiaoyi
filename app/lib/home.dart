@@ -2,6 +2,7 @@ part of 'main.dart';
 
 typedef _Turn = ({
   String input,
+  String? photo,
   Reply reply,
   int revision,
   bool local,
@@ -19,7 +20,8 @@ class Home extends StatefulWidget {
 class HomeState extends State<Home> with WidgetsBindingObserver {
   MemoryStore get db => widget.db;
   Cloud get cloud => widget.cloud;
-  late final assistant = Assistant(db, cloud);
+  late var assistant = Assistant(db, cloud);
+  bool _inCamera = false;
   late final voice = VoiceSession(
     db,
     (s, valid) => submit(s, valid: valid),
@@ -46,6 +48,8 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
         case 'entry':
           entries.add(call.arguments as Map);
           _handleEntries();
+        case 'level':
+          voice.updateLevel((call.arguments as num).toDouble());
         case 'ready':
         case 'partial':
           voice.event(call.method, call.arguments as String?);
@@ -74,6 +78,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     db.removeListener(redraw);
     voice.removeListener(redraw);
     voice.dispose();
+    assistant.close();
     input.dispose();
     keyboard.dispose();
     search.dispose();
@@ -88,6 +93,9 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
         state == AppLifecycleState.detached ||
         state == AppLifecycleState.hidden) {
       voice.end();
+      if (!_inCamera && chat && ModalRoute.of(context)?.isCurrent == true) {
+        setState(_resetChat);
+      }
     }
     if (foreground) _handleEntries();
   }
@@ -110,7 +118,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
         entries.insert(0, e);
         return;
       }
-      voice.end();
+      go(0);
       switch (e['kind']) {
         case 'share':
           await edit(
@@ -123,8 +131,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
         case 'search':
           go(1, focus: true);
         case 'speak':
-          go(0);
-          voice.localOnly = local || assistant.current?.private == true;
+          voice.localOnly = local;
           voice.single();
       }
       _handleEntries();
@@ -132,12 +139,23 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     redraw();
   }
 
+  void _resetChat() {
+    assistant.close();
+    assistant = Assistant(db, cloud);
+    turns.clear();
+    input.clear();
+    busy = false;
+    chat = false;
+    local = false;
+    voice.localOnly = false;
+  }
+
   void go(int index, {bool focus = false}) {
     voice.end();
     FocusScope.of(context).unfocus();
     setState(() {
       page = index;
-      chat = false;
+      _resetChat();
       if (focus) {
         search.clear();
         date = null;
@@ -147,6 +165,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
   }
 
   void type() {
+    voice.end();
     setState(() {
       page = 0;
       chat = true;
@@ -154,17 +173,57 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     keyboard.requestFocus();
   }
 
-  Future<void> capture() async {
-    if (busy) return;
+  Future<void> capture({ImageSource source = ImageSource.camera}) async {
+    if (busy || _inCamera) return;
     voice.end();
+    keyboard.unfocus();
+    _inCamera = true;
+    final owner = assistant;
+    String? file;
     try {
-      final file = await _pick(ImageSource.camera);
-      if (file != null && mounted) await edit(incoming: [file]);
+      file = await _pick(source);
     } catch (_) {
       if (!mounted) return;
-      notice('暂时无法拍照，可以从相册选图');
-      await edit();
+      if (source == ImageSource.camera) {
+        _inCamera = false;
+        if (await confirm(context, '无法打开相机', '可以从手机相册选择一张照片。', '选择照片') &&
+            mounted) {
+          await capture(source: ImageSource.gallery);
+        }
+      } else {
+        notice('未能读取图片，请重新选择');
+      }
+      return;
+    } finally {
+      _inCamera = false;
     }
+    if (file == null) return;
+    if (!mounted || owner != assistant) {
+      (ItemDraft()..photos.add(file)).discard();
+      return;
+    }
+    addPhoto(file);
+  }
+
+  void addPhoto(String file) {
+    final reply = assistant.attach(
+      file,
+      localOnly: local,
+      append: chat && turns.isNotEmpty && turns.last.reply.changed,
+    );
+    setState(() {
+      page = 0;
+      chat = true;
+      turns.add((
+        input: '',
+        photo: file,
+        reply: reply,
+        revision: db.revision,
+        local: local,
+        query: false,
+      ));
+    });
+    unawaited(voice.prompt(reply.text));
   }
 
   Future<void> edit({
@@ -191,20 +250,18 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     );
     if (!mounted) return;
     if (id != null) {
-      assistant.focus = id;
       if (row == null) {
+        _resetChat();
+        final saved = db.library.get(id)!;
+        local = saved.private;
+        final reply = assistant.afterEditor(saved);
         setState(() {
           page = 0;
           chat = true;
           turns.add((
             input: raw ?? '',
-            reply: Reply(
-              assistant.current?.name == '照片记忆'
-                  ? '照片已保存。可以接着说「这是转接头，放在书房蓝盒子里」。'
-                  : '记下了，可以接着补充或提问。',
-              ids: [id],
-              changed: true,
-            ),
+            photo: null,
+            reply: reply,
             revision: db.revision,
             local: local,
             query: false,
@@ -219,7 +276,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
 
   Future<void> details(Memory m) async {
     voice.end();
-    assistant.focus = m.id;
+    if (chat && assistant.draft == null) assistant.focus = m.id;
     await Navigator.of(
       context,
     ).push(MaterialPageRoute<void>(builder: (_) => Details(this, m.id)));
@@ -261,7 +318,10 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
   }) async {
     final content = text.trim();
     if (content.isEmpty || busy) return const Reply('请稍候');
-    final only = private ?? local;
+    final owner = assistant;
+    bool current() => mounted && owner == assistant && (valid?.call() ?? true);
+    final pending = owner.draft;
+    final only = (private ?? local) || pending?.local == true;
     if (valid == null) {
       voice.end();
       keyboard.unfocus();
@@ -273,52 +333,64 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
       busy = true;
     });
     final record = assistant.current;
+    final imagePath = pending != null
+        ? pending.photos.firstOrNull
+        : record != null && record.photos.isNotEmpty
+        ? db.file(record.photos.first).path
+        : null;
+    final ids = pending == null && record != null ? [record.id] : <String>[];
     Reply reply;
     try {
       if (RegExp('这是什么|这是啥|识别.*照片|这有啥用|这个怎么用').hasMatch(content) &&
-          record != null &&
-          record.photos.isNotEmpty) {
-        if (record.private || only) {
-          reply = Reply('这张照片仅在本机保存，未发送识别。', ids: [record.id]);
+          imagePath != null) {
+        if (record?.private == true && pending == null || only) {
+          reply = Reply('这张照片仅在本机保存，未发送识别。', ids: ids);
         } else if (!cloud.enabled) {
-          reply = Reply('识别照片需要先在设置里开启联网 AI。', ids: [record.id]);
+          reply = Reply('识图需先配置联网 AI。也可以告诉我物品叫什么。', ids: ids);
         } else {
           final ok = await confirm(
             context,
             '识别这张照片？',
-            '只发送「${record.name}」的第一张照片缩略图给通义千问，可能产生费用。',
+            '只发送第一张照片的缩略图给通义千问，可能产生费用。',
             '发送识别',
           );
-          if (!ok || !(valid?.call() ?? true)) {
+          if (!ok || !current()) {
             reply = const Reply('已取消识别');
           } else {
-            final label = await _identify(
-              cloud,
-              db.file(record.photos.first).path,
+            final label = await _identify(cloud, imagePath);
+            if (current() && pending != null && pending.name.isEmpty) {
+              pending.name = label.split('。').first.trim();
+            }
+            reply = Reply(
+              '看起来像$label${pending == null ? '' : '。${pending.prompt()}'}',
+              ids: ids,
             );
-            reply = Reply('看起来像$label', ids: [record.id]);
           }
         }
       } else {
-        reply = await assistant.turn(
+        reply = await owner.turn(
           content,
           localOnly: only,
           queryOnly: query,
           saveNote: saveNote,
           chosen: chosen,
-          stillValid: valid,
+          stillValid: current,
         );
       }
     } catch (e) {
       reply = Reply(failure(e), failed: true);
     }
-    if (mounted) {
+    if (mounted && owner == assistant) {
       setState(() {
         busy = false;
-        if (valid?.call() ?? true) {
-          voice.localOnly = local || assistant.current?.private == true;
+        if (current()) {
+          voice.localOnly =
+              local ||
+              assistant.current?.private == true ||
+              assistant.draft?.local == true;
           turns.add((
             input: content,
+            photo: null,
             reply: reply,
             revision: db.revision,
             local: only,
@@ -338,11 +410,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
       canPop: !nested,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) {
-          if (voice.active) {
-            voice.end();
-          } else {
-            go(0);
-          }
+          go(0);
         }
       },
       child: Scaffold(
@@ -402,7 +470,10 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     final size = mini ? 49.0 : 114.0;
     void begin() {
       keyboard.unfocus();
-      voice.localOnly = local || assistant.current?.private == true;
+      voice.localOnly =
+          local ||
+          assistant.current?.private == true ||
+          assistant.draft?.local == true;
     }
 
     final button = Semantics(
@@ -831,10 +902,28 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
         final r = turn.reply;
         final results = r.ids.map(db.library.get).whereType<Memory>().toList();
         final latest = turn == turns.last && turn.revision == db.revision;
+        final showPhoto =
+            turn.photo != null &&
+            assistant.draft?.photos.contains(turn.photo) == true;
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             if (turn.input.isNotEmpty) _bubble(turn.input, true),
+            if (showPhoto && !compact)
+              Align(
+                alignment: Alignment.centerRight,
+                child: Padding(
+                  padding: const EdgeInsets.only(bottom: 8),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(18),
+                    child: SizedBox(
+                      width: MediaQuery.sizeOf(context).width * .58,
+                      height: MediaQuery.sizeOf(context).height * .25,
+                      child: _photo(turn.photo!),
+                    ),
+                  ),
+                ),
+              ),
             Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
@@ -910,6 +999,195 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     );
   }
 
+  Widget _draftCard(ItemDraft draft, {bool compact = false}) {
+    final photo = draft.photos.firstOrNull;
+    final place = draft.place.isNotEmpty
+        ? draft.place
+        : draft.base != null
+        ? db.library.location(draft.base!)
+        : '待补位置';
+    final mini = compact || MediaQuery.viewInsetsOf(context).bottom > 0;
+    final size = mini ? 48.0 : 83.0;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 4, 14, 6),
+      child: panel(
+        Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(14),
+                  child: SizedBox.square(
+                    dimension: size,
+                    child: photo == null
+                        ? const ColoredBox(
+                            color: tint,
+                            child: Icon(
+                              Icons.inventory_2_outlined,
+                              color: teal,
+                            ),
+                          )
+                        : GestureDetector(
+                            onTap: () {
+                              voice.end();
+                              showDialog<void>(
+                                context: context,
+                                builder: (_) => Dialog.fullscreen(
+                                  backgroundColor: Colors.black,
+                                  child: SafeArea(
+                                    child: Stack(
+                                      children: [
+                                        Center(
+                                          child: InteractiveViewer(
+                                            maxScale: 5,
+                                            child: _photo(photo, full: true),
+                                          ),
+                                        ),
+                                        const CloseButton(color: Colors.white),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              );
+                            },
+                            child: _photo(photo),
+                          ),
+                  ),
+                ),
+                gap,
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        '${draft.local ? '仅本机 · ' : ''}待保存${draft.photos.length > 1 ? ' · ${draft.photos.length} 张照片' : ''}',
+                        style: const TextStyle(fontSize: 12, color: teal),
+                      ),
+                      Text(
+                        draft.name.isEmpty ? '待补名称' : draft.name,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w700,
+                          fontSize: 16,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      Text(
+                        place,
+                        style: small,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                if (!compact)
+                  FilledButton(
+                    onPressed: busy ? null : () => submit('保存'),
+                    style: FilledButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      minimumSize: const Size(66, 42),
+                    ),
+                    child: const Text('记下'),
+                  ),
+              ],
+            ),
+            if (!mini && draft.notes.isNotEmpty)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 7),
+                  child: Text(
+                    draft.notes,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: small,
+                  ),
+                ),
+              ),
+            if (!mini)
+              Row(
+                children: [
+                  const Expanded(child: Text('退出会丢弃草稿', style: small)),
+                  TextButton(
+                    onPressed: busy ? null : () => editDraft(draft),
+                    child: const Text('修改'),
+                  ),
+                  if (photo != null && !draft.local && cloud.enabled)
+                    TextButton(
+                      onPressed: busy ? null : () => submit('这是什么？'),
+                      child: const Text('识图'),
+                    ),
+                  TextButton(
+                    onPressed: busy ? null : () => submit('放弃'),
+                    child: const Text('放弃'),
+                  ),
+                ],
+              ),
+          ],
+        ),
+        padding: EdgeInsets.fromLTRB(12, 11, 12, mini ? 11 : 0),
+      ),
+    );
+  }
+
+  Future<void> editDraft(ItemDraft draft) async {
+    voice.end();
+    var name = draft.name, place = draft.place, notes = draft.notes;
+    final accepted = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('修改草稿'),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextFormField(
+              initialValue: name,
+              onChanged: (v) => name = v.trim(),
+              decoration: const InputDecoration(labelText: '名称'),
+            ),
+            space,
+            TextFormField(
+              initialValue: place,
+              onChanged: (v) => place = v.trim(),
+              decoration: const InputDecoration(labelText: '位置'),
+            ),
+            space,
+            TextFormField(
+              initialValue: notes,
+              onChanged: (v) => notes = v.trim(),
+              maxLines: 3,
+              decoration: const InputDecoration(labelText: '备注'),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, true),
+            child: const Text('完成'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || accepted != true || draft != assistant.draft) return;
+    if (name.isEmpty && draft.photos.isEmpty) {
+      notice('文字草稿需要一个物品名称');
+      return;
+    }
+    setState(() {
+      draft.name = name;
+      draft.place = place;
+      draft.notes = notes;
+    });
+  }
+
   Widget _chat() => Column(
     children: [
       Row(
@@ -923,7 +1201,14 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
           ),
           const Spacer(),
           TextButton.icon(
-            onPressed: busy ? null : () => setState(() => local = !local),
+            onPressed: busy
+                ? null
+                : () => setState(() {
+                    local = !local;
+                    if (assistant.draft?.base?.private != true) {
+                      assistant.draft?.local = local;
+                    }
+                  }),
             icon: Icon(
               local ? Icons.lock_outline : Icons.lock_open_outlined,
               size: 17,
@@ -943,6 +1228,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
             ? const Center(child: Text('说说想记住的事，或问我放在哪儿了', style: small))
             : _messages(),
       ),
+      if (assistant.draft case final draft?) _draftCard(draft),
       Padding(
         padding: const EdgeInsets.fromLTRB(8, 5, 13, 13),
         child: Row(
@@ -959,8 +1245,10 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                 onChanged: (_) => redraw(),
                 minLines: 1,
                 maxLines: 4,
-                decoration: const InputDecoration(
-                  hintText: '记一件事，或问小忆',
+                decoration: InputDecoration(
+                  hintText: assistant.draft == null
+                      ? '记一件事，或问小忆'
+                      : '补充名称、位置或备注',
                   isDense: true,
                   contentPadding: EdgeInsets.symmetric(
                     horizontal: 14,
@@ -989,11 +1277,13 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
   );
   Widget _speaker() {
     final title = switch (voice.phase) {
+      Phase.idle => '',
       Phase.listening => '正在听',
       Phase.thinking => '正在整理',
       Phase.reading => '正在回答',
       Phase.paused => '已暂停',
-      _ => '准备麦克风…',
+      Phase.permission => '正在检查录音权限…',
+      Phase.preparing => '正在打开麦克风…',
     };
     return SafeArea(
       top: false,
@@ -1001,7 +1291,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
         children: [
           Row(
             children: [
-              BackButton(onPressed: voice.end),
+              BackButton(onPressed: () => go(0)),
               const Spacer(),
               Text(
                 voice.continuous ? '连续对话' : '说一句',
@@ -1028,28 +1318,37 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
               ),
             ],
           ),
-          Flexible(
-            flex: 3,
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * .30,
+            ),
             child: SingleChildScrollView(
               child: Column(
                 children: [
                   space,
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: List.generate(
-                      25,
-                      (i) => Container(
-                        height: voice.paused
-                            ? 5
-                            : 5 +
-                                  (math.sin(i * 1.2).abs() *
-                                      (1 - (i - 12).abs() / 13) *
-                                      55),
-                        width: 4,
-                        margin: const EdgeInsets.symmetric(horizontal: 2),
-                        decoration: BoxDecoration(
-                          color: voice.dragCancel ? Colors.red : teal,
-                          borderRadius: BorderRadius.circular(5),
+                  SizedBox(
+                    height: 56,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: List.generate(
+                        25,
+                        (i) => AnimatedContainer(
+                          duration: const Duration(milliseconds: 108),
+                          height:
+                              5 +
+                              math.sin(i * 1.2).abs() *
+                                  (1 - (i - 12).abs() / 13) *
+                                  (voice.phase == Phase.listening
+                                      ? 9 + voice.level * 42
+                                      : voice.phase == Phase.reading
+                                      ? 23
+                                      : 0),
+                          width: 4,
+                          margin: const EdgeInsets.symmetric(horizontal: 2),
+                          decoration: BoxDecoration(
+                            color: voice.dragCancel ? Colors.red : teal,
+                            borderRadius: BorderRadius.circular(5),
+                          ),
                         ),
                       ),
                     ),
@@ -1064,6 +1363,14 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                     ),
                   ),
                   if (voice.holding) const Text('松开发送，向上滑动取消', style: small),
+                  if (!voice.holding && voice.phase == Phase.listening)
+                    Text(
+                      voice.localOnly || !db.flag('system')
+                          ? '本机中文识别 · 请说话'
+                          : '请说话，停顿后自动提交',
+                      style: small,
+                    ),
+                  if (voice.paused) const Text('点继续接着聊，或改用打字', style: small),
                   if (voice.draft.isNotEmpty && voice.phase != Phase.reading)
                     Padding(
                       padding: const EdgeInsets.all(12),
@@ -1073,7 +1380,27 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
               ),
             ),
           ),
-          Expanded(flex: 5, child: _messages(compact: true)),
+          const SizedBox(height: 12),
+          Expanded(child: _messages(compact: true)),
+          if (assistant.draft case final draft?)
+            _draftCard(draft, compact: true),
+          if (!voice.holding)
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                TextButton.icon(
+                  onPressed: busy ? null : type,
+                  icon: const Icon(Icons.keyboard_alt_outlined),
+                  label: const Text('改用打字'),
+                ),
+                if (assistant.draft != null)
+                  TextButton.icon(
+                    onPressed: busy ? null : () => submit('保存'),
+                    icon: const Icon(Icons.check_rounded),
+                    label: const Text('记下'),
+                  ),
+              ],
+            ),
           if (!voice.holding)
             Padding(
               padding: const EdgeInsets.all(15),
@@ -1104,7 +1431,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                         backgroundColor: const Color(0xffffeddd),
                         foregroundColor: const Color(0xffaa450c),
                       ),
-                      onPressed: voice.end,
+                      onPressed: voice.continuous ? () => go(0) : voice.end,
                       child: Text(voice.continuous ? '结束对话' : '取消'),
                     ),
                   ),
