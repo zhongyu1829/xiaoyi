@@ -5,14 +5,19 @@ import 'memory.dart';
 import 'store.dart';
 
 part 'draft.dart';
+part 'photo_lookup.dart';
 
 class Reply {
   final String text;
   final List<String> ids;
+
+  /// Record id to its closest saved photo. Empty values indicate text-only hits.
+  final Map<String, String>? photoMatches;
   final bool changed, choose, failed, clarify;
   const Reply(
     this.text, {
     this.ids = const [],
+    this.photoMatches,
     this.changed = false,
     this.choose = false,
     this.failed = false,
@@ -73,9 +78,11 @@ int? amountIn(String s) {
 }
 
 class Assistant {
-  Assistant(this.store, this.cloud);
+  Assistant(this.store, this.cloud, {this.comparePhotos, this.requestPreview});
   final MemoryStore store;
   final Cloud cloud;
+  final ComparePhotos? comparePhotos;
+  final RequestPreview? requestPreview;
   String focus = '';
   ItemDraft? draft;
   bool _closed = false;
@@ -97,6 +104,7 @@ class Assistant {
   }
 
   Reply attach(String photo, {bool localOnly = false, bool append = false}) {
+    if (draft?.search != null) _discard();
     final existing = append ? current : null;
     final pending = draft ??= ItemDraft(
       base: existing?.item == true ? existing : null,
@@ -492,6 +500,18 @@ class Assistant {
                       .split(RegExp('[、,， ]+'))
                       .any((word) => word.isNotEmpty && raw.contains(word))),
         );
+    final photo = draft;
+    if (photo != null &&
+        photo.photos.isNotEmpty &&
+        (photo.search != null || photoIntent(raw) != PhotoIntent.other)) {
+      return _photoTurn(
+        photo,
+        raw,
+        chosen,
+        local || photo.local,
+        () => valid() && identical(draft, photo),
+      );
+    }
     if (!query && !saveNote) {
       final spoken = _trim(raw);
       if (RegExp(

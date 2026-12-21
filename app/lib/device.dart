@@ -223,7 +223,13 @@ class VoiceSession extends ChangeNotifier {
           if (!valid()) return;
           if (ok != true && audible) notice('手机暂无可用的离线中文朗读，已显示文字回复');
         }
-        if (reply.failed || reply.choose || reply.clarify || !continuous) break;
+        // Photo candidates are numbered and can be selected on the next voice turn.
+        if (reply.failed ||
+            reply.choose && reply.photoMatches == null ||
+            reply.clarify ||
+            !continuous) {
+          break;
+        }
       } while (valid());
     } catch (e) {
       if (valid()) notice(failure(e));

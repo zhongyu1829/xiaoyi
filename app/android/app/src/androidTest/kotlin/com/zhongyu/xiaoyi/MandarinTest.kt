@@ -19,9 +19,23 @@ class MandarinTest {
     }
 
     @Test fun mandarinFixture() {
+        val text = decodeFixture("mandarin-sample.wav")
+        assertTrue("Synthetic phrase decoded as $text", text.contains("手机") && text.contains("冰箱"))
+    }
+
+    @Test fun askPhotoLocation() {
+        val text = decodeFixture("photo-locate.wav")
+        assertTrue("Synthetic phrase decoded as $text", text.contains("东西") && text.contains("在哪"))
+    }
+
+    @Test fun pickSecondMatch() {
+        val text = decodeFixture("photo-choice.wav")
+        assertEquals("第二个", text)
+    }
+
+    private fun decodeFixture(fixture: String): String {
         // Optional, local synthesized fixture. No actual user audio in the project.
         val assets = instrumentation.context.assets
-        val fixture = "mandarin-sample.wav"
         assumeTrue(fixture in assets.list("").orEmpty())
         val audio = assets.open(fixture).use { it.readBytes() }
         val pcm = ByteBuffer.wrap(audio).order(ByteOrder.LITTLE_ENDIAN)
@@ -33,12 +47,11 @@ class MandarinTest {
         }
         pcm.limit(pcm.position() + 4 + pcm.getInt())
         val samples = pcm.asShortBuffer()
-        MandarinModel(instrumentation.targetContext).use { model ->
-            val text = model.decode({
+        return MandarinModel(instrumentation.targetContext).use { model ->
+            model.decode({
                 if (!samples.hasRemaining()) null
                 else ShortArray(minOf(1600, samples.remaining())).also { samples.get(it) }
             }, {})
-            assertTrue("Synthetic phrase decoded as $text", text.contains("手机") && text.contains("冰箱"))
         }
     }
 }

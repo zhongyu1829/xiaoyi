@@ -20,7 +20,36 @@ class Home extends StatefulWidget {
 class HomeState extends State<Home> with WidgetsBindingObserver {
   MemoryStore get db => widget.db;
   Cloud get cloud => widget.cloud;
-  late var assistant = Assistant(db, cloud);
+  late var assistant = _newAssistant();
+  Assistant _newAssistant() => Assistant(
+    db,
+    cloud,
+    comparePhotos: (path, names) async =>
+        await device.invokeMapMethod<String, double>('matchPhotos', {
+          'path': path,
+          'photos': names,
+        }) ??
+        const {},
+    requestPreview: _requestPreview,
+  );
+  Future<List<int>?> _requestPreview(String path, bool finding) async {
+    if (!mounted || !foreground || local) return null;
+    final owner = assistant;
+    final ok = await confirm(
+      context,
+      finding ? '用联网 AI 识别物品名？' : '识别这张照片？',
+      finding
+          ? '只发送本次第一张照片的缩略图给通义千问，可能产生费用。历史照片和位置留在手机里。'
+          : '只发送第一张照片的缩略图给通义千问，可能产生费用。',
+      '发送识别',
+      cancel: finding ? '只查本机' : '取消',
+    );
+    if (!ok || !mounted || !foreground || owner != assistant || local) {
+      return null;
+    }
+    return device.invokeMethod<Uint8List>('previewImage', path);
+  }
+
   bool _inCamera = false;
   late final voice = VoiceSession(
     db,
@@ -141,7 +170,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
 
   void _resetChat() {
     assistant.close();
-    assistant = Assistant(db, cloud);
+    assistant = _newAssistant();
     turns.clear();
     input.clear();
     busy = false;
@@ -333,38 +362,27 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
       busy = true;
     });
     final record = assistant.current;
-    final imagePath = pending != null
-        ? pending.photos.firstOrNull
-        : record != null && record.photos.isNotEmpty
-        ? db.file(record.photos.first).path
-        : null;
-    final ids = pending == null && record != null ? [record.id] : <String>[];
     Reply reply;
     try {
-      if (RegExp('这是什么|这是啥|识别.*照片|这有啥用|这个怎么用').hasMatch(content) &&
-          imagePath != null) {
-        if (record?.private == true && pending == null || only) {
+      if (pending == null &&
+          record != null &&
+          record.photos.isNotEmpty &&
+          photoIntent(content) == PhotoIntent.identify) {
+        final ids = [record.id];
+        if (record.private || only) {
           reply = Reply('这张照片仅在本机保存，未发送识别。', ids: ids);
         } else if (!cloud.enabled) {
           reply = Reply('识图需先配置联网 AI。也可以告诉我物品叫什么。', ids: ids);
         } else {
-          final ok = await confirm(
-            context,
-            '识别这张照片？',
-            '只发送第一张照片的缩略图给通义千问，可能产生费用。',
-            '发送识别',
+          final preview = await _requestPreview(
+            db.file(record.photos.first).path,
+            false,
           );
-          if (!ok || !current()) {
+          if (preview == null || !current()) {
             reply = const Reply('已取消识别');
           } else {
-            final label = await _identify(cloud, imagePath);
-            if (current() && pending != null && pending.name.isEmpty) {
-              pending.name = label.split('。').first.trim();
-            }
-            reply = Reply(
-              '看起来像$label${pending == null ? '' : '。${pending.prompt()}'}',
-              ids: ids,
-            );
+            final label = await cloud.identify(preview, localOnly: only);
+            reply = Reply('看起来像$label', ids: ids);
           }
         }
       } else {
@@ -684,17 +702,33 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     );
   }
 
-  Widget _cards(List<Memory> rows, {void Function(Memory)? onSelect}) => panel(
+  Widget _cards(
+    List<Memory> rows, {
+    void Function(Memory)? onSelect,
+    Map<String, String>? photoMatches,
+  }) => panel(
     Column(
       children: [
         for (final m in rows) ...[
           if (m != rows.first) const Divider(height: 1, indent: 74),
-          _row(m, onSelect ?? details),
+          _row(
+            m,
+            onSelect ?? details,
+            matchedPhoto: photoMatches?[m.id],
+            number: photoMatches != null && onSelect != null
+                ? rows.indexOf(m) + 1
+                : null,
+          ),
         ],
       ],
     ),
   );
-  Widget _row(Memory m, void Function(Memory) tap) {
+  Widget _row(
+    Memory m,
+    void Function(Memory) tap, {
+    String? matchedPhoto,
+    int? number,
+  }) {
     final location = db.library.summary(m);
     final desc = m.item
         ? location == '待补位置' || m.borrower.isNotEmpty
@@ -710,7 +744,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
       leading: ClipRRect(
         borderRadius: BorderRadius.circular(13),
         child: SizedBox.square(
-          dimension: 49,
+          dimension: matchedPhoto == null ? 49 : 56,
           child: m.photos.isEmpty
               ? ColoredBox(
                   color: m.item ? tint : const Color(0xffffefdf),
@@ -721,27 +755,47 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                     color: m.item ? teal : const Color(0xffab622a),
                   ),
                 )
-              : _photo(db.file(m.photos.first).path),
+              : _photo(
+                  db
+                      .file(
+                        m.photos.contains(matchedPhoto)
+                            ? matchedPhoto!
+                            : m.photos.first,
+                      )
+                      .path,
+                ),
         ),
       ),
       title: Text(
-        m.name,
+        number == null ? m.name : '$number. ${m.name}',
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 16),
       ),
-      subtitle: Text(
-        '${m.pending ? '尚未整理 · ' : ''}${desc.isEmpty ? '查看详情' : desc}',
-        maxLines: 2,
-        overflow: TextOverflow.ellipsis,
-      ),
+      subtitle: matchedPhoto != null
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(desc, maxLines: 3, overflow: TextOverflow.ellipsis),
+                Text(
+                  '记录于 ${stamp(m.history.lastOrNull?.at ?? m.updated)}',
+                  style: small,
+                ),
+              ],
+            )
+          : Text(
+              '${m.pending ? '尚未整理 · ' : ''}${desc.isEmpty ? '查看详情' : desc}',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
       trailing: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          Text(
-            stamp(m.item ? m.updated : m.occurred, time: false).substring(5),
-            style: small,
-          ),
+          if (matchedPhoto == null)
+            Text(
+              stamp(m.item ? m.updated : m.occurred, time: false).substring(5),
+              style: small,
+            ),
           Icon(
             m.private
                 ? Icons.lock_outline_rounded
@@ -935,13 +989,17 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                 Flexible(child: _bubble(r.text, false)),
               ],
             ),
-            if (!compact && results.isNotEmpty) ...[
+            if ((!compact || latest && r.photoMatches != null) &&
+                results.isNotEmpty) ...[
               const SizedBox(height: 5),
               _cards(
                 results,
+                photoMatches: r.photoMatches,
                 onSelect: r.choose && latest
                     ? (m) => submit(
-                        turn.input,
+                        r.photoMatches == null
+                            ? turn.input
+                            : '第${results.indexOf(m) + 1}个',
                         chosen: m.id,
                         private: turn.local,
                         query: turn.query,
@@ -1001,6 +1059,33 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
 
   Widget _draftCard(ItemDraft draft, {bool compact = false}) {
     final photo = draft.photos.firstOrNull;
+    if (draft.search != null && photo != null) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+        child: panel(
+          Row(
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: SizedBox.square(dimension: 40, child: _photo(photo)),
+              ),
+              const SizedBox(width: 9),
+              const Expanded(child: Text('拍照找物\n照片未保存', style: small)),
+              if (!compact)
+                TextButton(
+                  onPressed: busy ? null : () => submit('改为记录'),
+                  child: const Text('改为记录'),
+                ),
+              TextButton(
+                onPressed: busy ? null : () => submit('结束找物'),
+                child: const Text('结束找物'),
+              ),
+            ],
+          ),
+          padding: const EdgeInsets.fromLTRB(12, 6, 3, 6),
+        ),
+      );
+    }
     final place = draft.place.isNotEmpty
         ? draft.place
         : draft.base != null
@@ -1110,12 +1195,24 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
             if (!mini)
               Row(
                 children: [
-                  const Expanded(child: Text('退出会丢弃草稿', style: small)),
+                  if (photo == null)
+                    const Expanded(child: Text('退出会丢弃草稿', style: small))
+                  else ...[
+                    TextButton.icon(
+                      onPressed: busy ? null : () => submit('这个东西上次放哪了？'),
+                      icon: const Icon(Icons.image_search_rounded, size: 19),
+                      label: Text(draft.photos.length > 1 ? '首图找物' : '找位置'),
+                    ),
+                    const Spacer(),
+                  ],
                   TextButton(
                     onPressed: busy ? null : () => editDraft(draft),
                     child: const Text('修改'),
                   ),
-                  if (photo != null && !draft.local && cloud.enabled)
+                  if (photo != null &&
+                      !draft.local &&
+                      cloud.enabled &&
+                      !cloud.paused)
                     TextButton(
                       onPressed: busy ? null : () => submit('这是什么？'),
                       child: const Text('识图'),
@@ -1248,6 +1345,8 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                 decoration: InputDecoration(
                   hintText: assistant.draft == null
                       ? '记一件事，或问小忆'
+                      : assistant.draft?.search != null
+                      ? '说出物品名或选择记录'
                       : '补充名称、位置或备注',
                   isDense: true,
                   contentPadding: EdgeInsets.symmetric(
@@ -1393,7 +1492,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                   icon: const Icon(Icons.keyboard_alt_outlined),
                   label: const Text('改用打字'),
                 ),
-                if (assistant.draft != null)
+                if (assistant.draft != null && assistant.draft?.search == null)
                   TextButton.icon(
                     onPressed: busy ? null : () => submit('保存'),
                     icon: const Icon(Icons.check_rounded),

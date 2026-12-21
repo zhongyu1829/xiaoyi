@@ -6,6 +6,7 @@ import 'package:xiaoyi/assistant.dart';
 import 'package:xiaoyi/cloud.dart';
 import 'package:xiaoyi/device.dart';
 import 'package:xiaoyi/main.dart';
+import 'package:xiaoyi/memory.dart';
 import 'package:xiaoyi/store.dart';
 import 'support.dart';
 
@@ -19,6 +20,7 @@ void main() {
   late List<String> calls, submitted, alerts;
   late Completer<String?> hearing;
   late Completer<bool> speaking;
+  late Map<String, double> similarities;
   bool permission = true;
   setUp(() async {
     dir = await Directory.systemTemp.createTemp('xy-voice-');
@@ -26,6 +28,7 @@ void main() {
     calls = [];
     submitted = [];
     alerts = [];
+    similarities = {};
     permission = true;
     messenger.setMockMethodCallHandler(device, (call) async {
       calls.add(call.method);
@@ -34,6 +37,8 @@ void main() {
           return permission;
         case 'connect':
           return [];
+        case 'matchPhotos':
+          return similarities;
         case 'listen':
           hearing = Completer<String?>();
           return hearing.future;
@@ -137,6 +142,74 @@ void main() {
     expect(alerts.last, contains('权限'));
     expect(calls.where((c) => c == 'listen'), hasLength(1));
   });
+  testWidgets(
+    'continuous voice can see and choose a photo match, then leave cleanly',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 680);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final date = DateTime(2026, 12, 21, 11, 30);
+      final first = '${newId()}.jpg', second = '${newId()}.jpg';
+      similarities = {first: .94, second: .76};
+      await tester.runAsync(
+        () => db.save([
+          Memory(
+            name: '银色转接头',
+            created: date,
+            raw: '',
+            item: true,
+            photos: [first],
+            place: '玄关',
+          ),
+          Memory(
+            name: '白色转接头',
+            created: date,
+            raw: '',
+            item: true,
+            photos: [second],
+            place: '蓝盒子',
+          ),
+        ], at: date),
+      );
+      final revision = db.revision;
+      await tester.pumpWidget(Xiaoyi(db, Cloud(db)));
+      await tester.pumpAndSettle();
+      final home = tester.state<HomeState>(find.byType(Home));
+      home.addPhoto('${dir.path}/xy-photo-query.jpg');
+      await tester.pumpAndSettle();
+      expect(find.text('找位置'), findsOneWidget);
+      speaking.complete(true);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.mic_none_rounded));
+      await tester.pumpAndSettle();
+      hearing.complete('这个东西之前放在哪里了');
+      await tester.pumpAndSettle();
+      expect(home.voice.phase, Phase.reading);
+      expect(find.text('2. 白色转接头'), findsWidgets);
+      speaking.complete(true);
+      await tester.pumpAndSettle();
+      expect(calls.where((call) => call == 'listen'), hasLength(2));
+      hearing.complete('第二个');
+      await tester.pumpAndSettle();
+      expect(home.assistant.current?.name, '白色转接头');
+      expect(find.text('白色转接头上次记录在 蓝盒子。'), findsWidgets);
+      expect(find.text('记录于 2026-12-21  11:30'), findsWidgets);
+      expect(calls.where((call) => call == 'matchPhotos'), hasLength(1));
+      speaking.complete(true);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('结束对话'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('打字'));
+      await tester.pumpAndSettle();
+      expect(home.assistant.draft, isNull);
+      expect(home.assistant.current, isNull);
+      expect(find.text('结束找物'), findsNothing);
+      expect(find.textContaining('蓝盒子'), findsNothing);
+      expect(db.revision, revision);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('past location in the reply and current location on the card', (
     tester,
   ) async {

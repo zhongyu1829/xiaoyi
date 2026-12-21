@@ -11,6 +11,8 @@ class ItemDraft {
     }
   }
   final Memory? base;
+  PhotoDescription? description;
+  PhotoSearch? search;
   final photos = <String>[];
   final source = <String>[];
   String name = '', place = '', notes = '';
@@ -63,7 +65,7 @@ class ItemDraft {
   String prompt({bool photo = false}) {
     if (!hasPlace) {
       if (name.isNotEmpty) return '你准备把$name放在哪里？';
-      return photo ? '收到照片了。你准备把它放在哪里？也可以一起告诉我它叫什么。' : '你准备把它放在哪里？';
+      return photo ? '收到照片了。你准备把它放在哪里？想找它的话，可以问我「上次放哪了」。' : '你准备把它放在哪里？';
     }
     if (name.isEmpty) return '位置是$place。这件东西叫什么？';
     final summary = place.isEmpty ? '已补充$name的照片。' : '$name，放在$place。';

@@ -20,6 +20,7 @@ class MainActivity : FlutterActivity() {
     private lateinit var voice: Voice
     private val worker=Executors.newSingleThreadExecutor()
     private val vault by lazy { Vault(applicationContext) }
+    private val photoMatcher = lazy { PhotoMatcher(applicationContext) }
     private var picker: Pair<MethodCall,MethodChannel.Result>?=null
     private var connected=false
     private val queued=mutableListOf<Map<String,Any>>()
@@ -134,6 +135,12 @@ class MainActivity : FlutterActivity() {
             "speak" -> voice.speak(call.arguments as String,reply)
             "loadKey" -> background(reply,"无法读取本机密钥"){vault.loadKey()}
             "saveKey" -> background(reply,"无法保存本机密钥"){vault.saveKey(call.arguments as String);null}
+            "matchPhotos" -> background(reply, "本机图片比对暂时不可用") {
+                photoMatcher.value.compare(
+                    requireNotNull(call.argument<String>("path")),
+                    requireNotNull(call.argument<List<String>>("photos"))
+                )
+            }
             "prepareImage","previewImage" -> background(reply,"不能读取这张图片，请重新选择"){
                 val f=File(call.arguments as String).canonicalFile
                 // Android may resolve /data/user/0 and /data/data to the same directory.
@@ -185,6 +192,7 @@ class MainActivity : FlutterActivity() {
     }
     override fun onDestroy() {
         if(::voice.isInitialized)voice.dispose()
+        worker.execute { if (photoMatcher.isInitialized()) photoMatcher.value.close() }
         worker.shutdown()
         super.onDestroy()
     }

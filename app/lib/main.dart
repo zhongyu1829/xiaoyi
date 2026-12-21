@@ -169,8 +169,9 @@ Future<bool> confirm(
   BuildContext ctx,
   String title,
   String body,
-  String action,
-) async =>
+  String action, {
+  String cancel = '取消',
+}) async =>
     await showDialog<bool>(
       context: ctx,
       builder: (dialog) => AlertDialog(
@@ -179,7 +180,7 @@ Future<bool> confirm(
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(dialog),
-            child: const Text('取消'),
+            child: Text(cancel),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(dialog, true),

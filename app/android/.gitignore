@@ -13,4 +13,6 @@ key.properties
 **/*.keystore
 **/*.jks
 /app/src/main/assets/vosk-model-*.zip
+/app/src/main/assets/mobilenet_v3_small.tflite
 /app/src/androidTest/assets/mandarin-sample.wav
+/app/src/androidTest/assets/photo-*.wav
