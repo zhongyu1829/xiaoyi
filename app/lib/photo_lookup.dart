@@ -10,6 +10,7 @@ enum PhotoIntent { locate, identify, other }
 // alone always needs confirmation, as do several plausible hits.
 const _candidate = 0.68;
 const _strong = 0.92;
+const _possible = 0.55;
 
 PhotoIntent photoIntent(String input) {
   final text = input.replaceAll(RegExp(r'\s+'), '');
@@ -76,10 +77,10 @@ Map<String, int> _nameHits(
 
 int? _choice(String input) {
   final match = RegExp(
-    r'^(?:我要|就是|是|选|选择)?第?([1-9一二三四五六七八九])(?:个|件|张|条|号)?(?:那个|的|吧)?$',
+    r'^(?:我要|就是|是|选|选择)?第?([1-9]\d{0,3}|[一二三四五六七八九十])(?:个|件|张|条|号)?(?:那个|的|吧)?$',
   ).firstMatch(input);
   if (match == null) return null;
-  return int.tryParse(match[1]!) ?? '一二三四五六七八九'.indexOf(match[1]!) + 1;
+  return int.tryParse(match[1]!) ?? '一二三四五六七八九十'.indexOf(match[1]!) + 1;
 }
 
 extension _PhotoLookup on Assistant {
@@ -153,7 +154,12 @@ extension _PhotoLookup on Assistant {
           RegExp(
             r'^(那|它|这个|这件|再|更|的)*(以前|之前|原来|上次移动前|历史)(呢|在哪|放哪|的位置|在什么地方|放在哪里|在哪里|了)*$',
           ).hasMatch(input)) {
-        return _answer('之前', [current!], focus);
+        final previous = _answer('之前', [current!], focus);
+        return Reply(
+          previous.text,
+          ids: previous.ids,
+          photoMatches: search.reply.photoMatches,
+        );
       }
     }
     if (intent == PhotoIntent.identify) {
@@ -252,7 +258,7 @@ extension _PhotoLookup on Assistant {
         }
       }
       final label = names[m.id] ?? 0;
-      if (best >= _candidate || label > 0) {
+      if (best >= _possible || label > 0) {
         hits.add((row: m, score: best, label: label, file: file));
       }
     }
@@ -263,6 +269,16 @@ extension _PhotoLookup on Assistant {
       final byScore = (b.label + b.score).compareTo(a.label + a.score);
       return byScore != 0 ? byScore : b.row.updated.compareTo(a.row.updated);
     });
+    // Offer weaker matches only when the ordinary search came up empty.
+    // These scores never authorize an automatic answer.
+    final weak =
+        hits.isNotEmpty &&
+        hits.every((h) => h.label == 0 && h.score < _candidate);
+    if (weak) {
+      if (hits.length > 3) hits.removeRange(3, hits.length);
+    } else {
+      hits.removeWhere((h) => h.label == 0 && h.score < _candidate);
+    }
     if (hits.length == 1) {
       final hit = hits.single;
       if (hit.score >= _strong ||
@@ -272,6 +288,7 @@ extension _PhotoLookup on Assistant {
       }
     }
     final lead = [
+      if (weak) '外观有些像，请核对照片。',
       if (onlineFailed) '联网识别失败，已改用本机查找。',
       if (imageFailed) '本机图片比对未完成。',
       if (!refine && photo.description != null)

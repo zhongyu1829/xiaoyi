@@ -18,6 +18,16 @@ class MandarinTest {
         }
     }
 
+    @Test fun silenceAndIsolatedTapsDoNotOpenTheGate() {
+        SpeechGate().use { gate ->
+            repeat(75) { n ->
+                val frame = ShortArray(640)
+                if (n % 15 == 5) repeat(100) { frame[it] = if (it % 2 == 0) 17500 else -17500 }
+                assertTrue("unexpected speech on frame $n", !gate.accepts(frame, frame.size))
+            }
+        }
+    }
+
     @Test fun mandarinFixture() {
         val text = decodeFixture("mandarin-sample.wav")
         assertTrue("Synthetic phrase decoded as $text", text.contains("手机") && text.contains("冰箱"))
@@ -47,6 +57,19 @@ class MandarinTest {
         }
         pcm.limit(pcm.position() + 4 + pcm.getInt())
         val samples = pcm.asShortBuffer()
+        SpeechGate().use { gate ->
+            val speech = samples.duplicate()
+            var detected = false
+            while (speech.hasRemaining()) {
+                val block = ShortArray(minOf(640, speech.remaining()))
+                speech.get(block)
+                if (gate.accepts(block, block.size)) {
+                    detected = true
+                    break
+                }
+            }
+            assertTrue("no speech detected for $fixture", detected)
+        }
         return MandarinModel(instrumentation.targetContext).use { model ->
             model.decode({
                 if (!samples.hasRemaining()) null

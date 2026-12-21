@@ -1,12 +1,14 @@
 # 小忆 Android
 
-2026-12-21 · v0.1.3 个人测试版 · Android 8.0 及以上
+2026-12-21 · v0.1.4 个人测试版 · Android 8.0 及以上
 
 ## 运行
 
 本地开发使用 Flutter 3.32.8、Dart 3.8.1、JDK 21 和 Android SDK。工程只生成 Android 目标。以下命令在 `app` 目录执行。
 
 首次构建自动从 [Vosk 官方模型库](https://alphacephei.com/vosk/models)获取 `vosk-model-small-cn-0.22.zip`，校验 SHA-256 后打入 APK。模型约 42 MiB，使用 [Apache 2.0 许可](android/app/src/main/assets/LICENSE-Apache-2.0.txt)。如果构建机无法自动获取，可将[原始压缩包](https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip)放进 `android/app/src/main/assets` 后重试。用户手机无需再下载模型。
+
+Gradle 通过 JitPack 获取 [Android VAD](https://github.com/gkonovalov/android-vad) 的 WebRTC 组件 2.0.10，用于手机端人声检测。JitPack 仓库仅向该组件开放。
 
 拍照找物使用 [MediaPipe Image Embedder](https://developers.google.com/edge/mediapipe/solutions/vision/image_embedder) 的 MobileNet V3 Small 模型，在 Android 端用 [LiteRT](https://ai.google.dev/edge/litert/android) 比较图片特征。构建时也会下载并校验[约 4 MB 的模型文件](https://storage.googleapis.com/mediapipe-models/image_embedder/mobilenet_v3_small/float32/1/mobilenet_v3_small.tflite)。可提前放到 `android/app/src/main/assets/mobilenet_v3_small.tflite`，许可为 Apache 2.0。
 
@@ -37,6 +39,7 @@ adb install -r build/app/outputs/flutter-apk/app-release.apk
 | 记账与生活 | 输入「上周六给车换了机油，花了 350 元」，再问「上次保养花了多少」。用「刚才说错了，是 380 元」纠正金额。 |
 | 照片和分享 | 首页拍照或从系统分享文字、图片到小忆。允许留空名称和位置。分享先预览，文字不会自动执行。记忆页右上角可手动添加或从相册选图。 |
 | 拍照找物 | 拍照后说「这个东西我之前放哪儿了？」或点「找位置」。比对本次第一张照片与已保存的物品照片。候选可点选，也能说「第二个」。查不到时可直接说物品名或别名。 |
+| 语音找物 | 直接问「我的耳机在哪里？」。弹窗展示物品存档照片、位置、时间和备注，包括名称或别名相符的候选项。点照片放大并暂停连续对话，点「继续」恢复收音。可收起弹窗，或从本轮对话重新展开。 |
 | 搜索与详情 | 可按日期、名称、别名、位置和原话检索。点开卡片可移动、更正或查看历史。撤销仅覆盖当前进程最近一次更改。 |
 | 桌面入口 | 在安卓桌面添加「小忆快捷入口」，包含说一句、拍照和搜索。 |
 | 数据与备份 | SQLite 和照片留在应用私有目录。导出时选位置并设置密码，妥善保存密码和备份。恢复将整体替换设备内记忆。 |
@@ -46,7 +49,7 @@ adb install -r build/app/outputs/flutter-apk/app-release.apk
 | 识别场景 | 实际行为 |
 | --- | --- |
 | 首次安装 | 默认离线。可在设置中单独开启讯飞双引擎或系统识别。 |
-| 讯飞双引擎已开启，网络正常 | 同一段 16 kHz 单声道 PCM 供内置 Vosk 和讯飞使用。讯飞流式返回的最终结果优先，每轮只提交一次。 |
+| 讯飞双引擎已开启，网络正常 | 内置 Vosk 持续处理本轮录音。本机 WebRTC 检测到人声后才连接讯飞，并补发最多 320 毫秒的开头。讯飞流式返回的最终结果优先，每轮只提交一次。人声检测不可用时仅用 Vosk。 |
 | 无网、连接异常、服务限流、结果为空或超时 | 使用本机已识别的同一句。暂停、取消和退出会停止该轮转写，不继续发送音频。 |
 | 达到本机上限或收到讯飞日限额错误 | 当天剩余时间只用本机引擎。收到总量不足、未授权或授权过期错误时暂停讯飞，待检查授权并重新填写凭据。 |
 | 隐私模式或本轮「仅本机」 | 只用 Vosk，不走讯飞、系统听写或联网模型。需要保密时请在开口前开启，已经发出的声音无法撤回。 |
@@ -62,6 +65,12 @@ adb install -r build/app/outputs/flutter-apk/app-release.apk
 - 「理解与识图模型」可选 [Qwen3.5 Flash](https://help.aliyun.com/zh/model-studio/qwen3-5-flash) 或 [Qwen3.5 Plus](https://help.aliyun.com/zh/model-studio/qwen3-5-plus)。默认 Flash。简单存放、移动等明确指令依旧优先本机执行。
 - 「回答模型」可选本机回答、Flash 或 Plus。默认本机回答。联网回答会按需发送问题、最近两轮非私密闲聊或命中的非私密生活摘要。物品位置由手机填入，跳过私密记录和待确认的候选。退出后清空短期闲聊。普通搜索、拍照找物结果和保存确认不会额外请求回答模型。
 - 应用根据模型返回的用量估算本月费用，默认达到 5 元后暂停。估算口径见[开发文档](../docs/xiaoyi-android-v0.1.md)。没有收到有效用量的请求可能漏计，实际费用以服务商账单为准。
+
+## 找物和调用明细
+
+本机按图片特征的余弦相似度排序，每件物品保留最像的那张照片。只有图片线索时，单个候选达到 0.92 可直接回答，达到 0.68 的多件或较弱结果会列出供确认。没有这类结果或名称线索时，展示得分至少 0.55 的前三件，用户确认后再回答。这些是筛选阈值，不能解读为识别正确率。
+
+「设置 → 语音与隐私 → 讯飞调用明细」显示最近 7 天本机的连接尝试。记录北京时间、手动或自动触发方式、已发送音频时长和处理结果。升级前仅有每日总数。明细不含录音、识别文字、密钥或物品信息，也不进入备份。短促敲击和静音通常不会触发连接，附近的人声或电视声音仍可能触发。连续对话打开播报时，会在播报后稍等再收音。
 
 ## 当前边界
 

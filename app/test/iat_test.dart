@@ -40,7 +40,7 @@ void main() {
   IatTurn start() => service.start(private: false, report: status.add)!;
   Future<String> run() {
     final turn = start();
-    turn.audio(turn.id, frame);
+    turn.audio(turn.id, frame, speech: true);
     return turn.finish('本机结果');
   }
 
@@ -113,9 +113,9 @@ void main() {
         server.add(segment(3, '多余', last: true));
       };
       final turn = start();
-      turn.audio(99, frame);
-      turn.audio(turn.id, frame);
-      turn.audio(turn.id, frame);
+      turn.audio(99, frame, speech: true);
+      turn.audio(turn.id, frame, speech: true);
+      turn.audio(turn.id, frame, speech: true);
       expect(await turn.finish('离线'), '第二个');
       expect(packets.map((e) => e['data']['status']), [0, 1, 2]);
       expect(packets.first['common']['app_id'], 'example');
@@ -124,6 +124,14 @@ void main() {
       expect(base64Decode(packets.first['data']['audio']), frame);
       expect(packets.last['data']['audio'], '');
       expect(service.used, 1);
+      final log = (await db.iatAttempts(asOf: clock)).single;
+      expect(log['at'], clock.millisecondsSinceEpoch);
+      expect(log['source'], IatSource.shortcut.label);
+      expect(log['outcome'], '讯飞已识别');
+      expect(log['audioMs'], 80);
+      expect(jsonEncode(log), isNot(contains('第二')));
+      expect(jsonEncode(log), isNot(contains(keys.secret)));
+      expect(db.backupData(), isNot(contains('讯飞已识别')));
       expect(closes, 1);
     },
   );
@@ -132,20 +140,55 @@ void main() {
     () async {
       final silent = start();
       for (int i = 0; i < 40; i++) {
-        silent.audio(silent.id, Uint8List(1280));
+        silent.audio(silent.id, Uint8List(1280), speech: false);
       }
       expect(await silent.finish(''), '');
       expect(service.used, 0);
       expect(connections, 0);
       final speaking = start();
       for (int i = 0; i < 15; i++) {
-        speaking.audio(speaking.id, Uint8List(1280));
+        speaking.audio(speaking.id, Uint8List(1280), speech: false);
       }
       onEnd = () => server.add(segment(1, '下一句', last: true));
-      speaking.audio(speaking.id, frame);
+      speaking.audio(speaking.id, frame, speech: true);
       expect(await speaking.finish(''), '下一句');
       expect(packets, hasLength(9));
       expect(base64Decode(packets[7]['data']['audio']), frame);
+    },
+  );
+  test('loud non-speech never reserves a call or appears in history', () async {
+    final turn = start();
+    for (int i = 0; i < 45; i++) {
+      turn.audio(turn.id, frame, speech: false);
+    }
+    expect(await turn.finish('本机短句'), '本机短句');
+    expect(await db.iatAttempts(), isEmpty);
+    expect(connections, 0);
+    expect(reads, 0);
+    expect(service.used, 0);
+  });
+  test(
+    'history shows auto-listening failures and expires old attempts',
+    () async {
+      fail = true;
+      final turn = service.start(
+        private: false,
+        report: status.add,
+        source: IatSource.next,
+      )!;
+      turn.audio(turn.id, frame, speech: true);
+      await turn.finish('本机');
+      final log = (await db.iatAttempts(asOf: clock)).single;
+      expect(log['source'], '回答后自动接听');
+      expect(log['outcome'], contains('连接失败'));
+      expect(log['audioMs'], 0);
+      clock = clock.add(const Duration(days: 8));
+      expect(await db.iatAttempts(asOf: clock), isEmpty);
+      await run();
+      expect(
+        (await db.iatAttempts(asOf: clock)).single['source'],
+        IatSource.shortcut.label,
+      );
     },
   );
   test('offline, privacy and cancellation never start an upload', () async {
@@ -154,12 +197,13 @@ void main() {
     expect(service.start(private: true, report: status.add), isNull);
     final turn = start();
     turn.cancel();
-    turn.audio(turn.id, frame);
+    turn.audio(turn.id, frame, speech: true);
     await db.setOption('privacy', '1');
     expect(service.start(private: false, report: status.add), isNull);
     expect(connections, 0);
     expect(reads, 0);
     expect(service.used, 0);
+    expect(await db.iatAttempts(), isEmpty);
   });
   test(
     'failed handshake keeps local text, cap survives restart and resets on Beijing date',
@@ -192,6 +236,10 @@ void main() {
       expect(service.blocked, isTrue);
       expect(service.start(private: false, report: status.add), isNull);
       expect(connections, 1);
+      expect(
+        (await db.iatAttempts(asOf: clock)).single['outcome'],
+        contains('11201'),
+      );
       clock = clock.add(const Duration(days: 1));
       expect(service.blocked, isFalse);
     },
@@ -220,7 +268,7 @@ void main() {
       final sent = Completer<void>();
       onEnd = sent.complete;
       final turn = start();
-      turn.audio(turn.id, frame);
+      turn.audio(turn.id, frame, speech: true);
       final result = turn.finish('本机结果');
       await sent.future;
       turn.cancel();

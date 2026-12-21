@@ -15,6 +15,7 @@ import 'memory.dart';
 import 'store.dart';
 
 part 'home.dart';
+part 'results.dart';
 part 'records.dart';
 part 'settings.dart';
 

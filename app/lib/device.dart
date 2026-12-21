@@ -38,10 +38,17 @@ class VoiceSession extends ChangeNotifier {
   final Xunfei xunfei;
   IatTurn? _relay;
   String engine = '本机离线';
-  void audio(int stream, Uint8List pcm) {
+  void audio(int stream, Uint8List pcm, {required bool speech}) {
     if (_listening && !localOnly && !store.flag('privacy')) {
-      _relay?.audio(stream, pcm);
+      _relay?.audio(stream, pcm, speech: speech);
     }
+  }
+
+  void detectorUnavailable(int stream) {
+    if (_relay?.id != stream || !_listening) return;
+    _relay?.cancel();
+    engine = '人声检测不可用 · 本机离线';
+    notifyListeners();
   }
 
   Phase phase = Phase.idle;
@@ -139,6 +146,7 @@ class VoiceSession extends ChangeNotifier {
       return;
     }
     continuous = (time - _when).inMilliseconds < 350;
+    if (continuous) _relay?.source = IatSource.tap;
     _lift();
     if (!continuous && _listening) finish();
     notifyListeners();
@@ -190,6 +198,11 @@ class VoiceSession extends ChangeNotifier {
 
   Future<void> _run() async {
     stopPrompt();
+    var source = paused
+        ? IatSource.resume
+        : holding
+        ? IatSource.hold
+        : IatSource.shortcut;
     final id = ++_epoch;
     final startedDown = holding;
     bool valid() => id == _epoch;
@@ -210,6 +223,9 @@ class VoiceSession extends ChangeNotifier {
         final useSystem = !private && !xunfei.enabled && store.flag('system');
         final relay = xunfei.start(
           private: private,
+          source: source == IatSource.hold && continuous
+              ? IatSource.tap
+              : source,
           report: (status) {
             if (valid()) {
               engine = status;
@@ -270,12 +286,17 @@ class VoiceSession extends ChangeNotifier {
           if (!valid()) return;
           if (ok != true && audible) notice('手机暂无可用的离线中文朗读，已显示文字回复');
         }
-        // Photo candidates are numbered and can be selected on the next voice turn.
+        // Item candidates can be selected on the next voice turn.
         if (reply.failed ||
-            reply.choose && reply.photoMatches == null ||
+            reply.choose && !reply.itemResult ||
             reply.clarify ||
             !continuous) {
           break;
+        }
+        source = IatSource.next;
+        // Don't feed the end of the speaker's audio back to the detector.
+        if (audible && xunfei.enabled && !localOnly) {
+          await Future<void>.delayed(const Duration(milliseconds: 230));
         }
       } while (valid());
     } catch (e) {

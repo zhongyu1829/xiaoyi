@@ -1,5 +1,9 @@
 allprojects {
     repositories {
+        exclusiveContent {
+            forRepository { maven { url = uri("https://jitpack.io") } }
+            filter { includeModule("com.github.gkonovalov.android-vad", "webrtc") }
+        }
         google()
         mavenCentral()
     }

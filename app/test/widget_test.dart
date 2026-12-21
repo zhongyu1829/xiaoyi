@@ -109,6 +109,7 @@ void main() {
       voice.audio(
         (engines.single as Map)['stream'],
         Uint8List.fromList(List.filled(1280, 10)),
+        speech: true,
       );
       hearing.complete('本机识别');
       await finalResult.future.timeout(const Duration(seconds: 5));
@@ -195,6 +196,88 @@ void main() {
       expect(voice.active, isFalse);
     },
   );
+  test(
+    'two questions with playback and an empty follow-up open exactly two sockets',
+    () async {
+      await db.setOption('iat', '1');
+      await db.setOption('iatConfigured', '1');
+      var connections = 0;
+      final service = Xunfei(
+        db,
+        online: () async => true,
+        keys: () async => const IatKeys('demo', 'test', 'secret'),
+        connect: (_) async {
+          final server = StreamController<String>();
+          final question = ++connections == 1 ? '我的耳机在哪里？' : '第二个';
+          return (
+            messages: server.stream,
+            send: (String packet) {
+              if (jsonDecode(packet)['data']['status'] == 2) {
+                server.add(
+                  '{"code":0,"data":{"status":2,"result":{"sn":1,"ws":[{"cw":[{"w":"$question"}]}]}}}',
+                );
+              }
+            },
+            close: () {
+              unawaited(server.close());
+            },
+          );
+        },
+      );
+      voice.dispose();
+      voice = VoiceSession(
+        db,
+        (text, valid) async {
+          submitted.add(text);
+          return submitted.length == 1
+              ? const Reply('请选择物品', choose: true, lookup: true)
+              : const Reply('耳机上次记录在抽屉里。');
+        },
+        alerts.add,
+        xunfei: service,
+      );
+      Future<void> waitUntil(bool Function() ready) async {
+        final timeout = Stopwatch()..start();
+        while (!ready() && timeout.elapsed < const Duration(seconds: 4)) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+        }
+        expect(ready(), isTrue);
+      }
+
+      voice.down(1, Duration.zero, 0);
+      voice.up(1, const Duration(milliseconds: 65));
+      for (int i = 1; i <= 2; i++) {
+        await waitUntil(() => engines.length == i);
+        final stream = (engines.last as Map)['stream'] as int;
+        voice.audio(stream, Uint8List(1280), speech: false);
+        voice.audio(
+          stream,
+          Uint8List.fromList(List.filled(1280, 10)),
+          speech: true,
+        );
+        hearing.complete('离线备选');
+        await waitUntil(() => voice.phase == Phase.reading);
+        expect(connections, i);
+        speaking.complete(true);
+      }
+      await waitUntil(() => engines.length == 3);
+      final last = (engines.last as Map)['stream'] as int;
+      for (int i = 0; i < 40; i++) {
+        voice.audio(last, Uint8List(1280), speech: false);
+      }
+      hearing.complete('');
+      await waitUntil(() => voice.paused);
+      expect(submitted, ['我的耳机在哪里？', '第二个']);
+      expect(calls.where((e) => e == 'speak'), hasLength(2));
+      expect(service.used, 2);
+      expect(connections, 2);
+      expect((await db.iatAttempts()).map((row) => row['source']), [
+        IatSource.next.label,
+        IatSource.tap.label,
+      ]);
+    },
+  );
+
   test('empty transcript and permission denial never submit', () async {
     voice.single();
     await flush();
@@ -257,7 +340,7 @@ void main() {
       hearing.complete('第二个');
       await tester.pumpAndSettle();
       expect(home.assistant.current?.name, '白色转接头');
-      expect(find.text('白色转接头上次记录在 蓝盒子。'), findsWidgets);
+      expect(find.text('白色转接头上次记录在蓝盒子。'), findsWidgets);
       expect(find.text('记录于 2026-12-21  11:30'), findsWidgets);
       expect(calls.where((call) => call == 'matchPhotos'), hasLength(1));
       speaking.complete(true);
@@ -271,6 +354,146 @@ void main() {
       expect(find.text('结束找物'), findsNothing);
       expect(find.textContaining('蓝盒子'), findsNothing);
       expect(db.revision, revision);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'spoken name opens the stored photo while paused and can show the conversation again',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 680);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final photo = '${newId()}.jpg';
+      final date = DateTime(2026, 12, 21, 11, 30);
+      await tester.runAsync(
+        () => db.save([
+          Memory(
+            name: '耳机',
+            created: date,
+            raw: '',
+            item: true,
+            place: '在抽屉里',
+            photos: [photo],
+          ),
+        ], at: date),
+      );
+      final revision = db.revision;
+      await tester.pumpWidget(Xiaoyi(db, Cloud(db)));
+      await tester.pumpAndSettle();
+      final home = tester.state<HomeState>(find.byType(Home));
+      home.voice.down(1, Duration.zero, 0);
+      home.voice.up(1, const Duration(milliseconds: 85));
+      await tester.pumpAndSettle();
+      hearing.complete('我的耳机在哪里？');
+      await tester.pumpAndSettle();
+      expect(home.voice.phase, Phase.reading);
+      expect(find.text('查找结果'), findsOneWidget);
+      expect(find.text('耳机上次记录在抽屉里。'), findsWidgets);
+      expect(find.text('抽屉里'), findsOneWidget);
+      expect(find.text('记录于 2026-12-21  11:30'), findsWidgets);
+      expect(calls, isNot(contains('matchPhotos')));
+      speaking.complete(true);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.zoom_in_rounded));
+      await tester.pumpAndSettle();
+      expect(home.voice.paused, isTrue);
+      expect(find.byType(InteractiveViewer), findsOneWidget);
+      await tester.tap(find.byType(CloseButton));
+      await tester.pumpAndSettle();
+      expect(find.text('继续'), findsOneWidget);
+      await tester.tap(find.byTooltip('收起结果'));
+      await tester.pumpAndSettle();
+      expect(find.text('查找结果'), findsNothing);
+      await tester.tap(find.text('展开结果').hitTestable());
+      await tester.pumpAndSettle();
+      expect(find.text('查找结果'), findsOneWidget);
+      await tester.tap(find.text('结束对话'));
+      await tester.pumpAndSettle();
+      expect(find.text('查找结果'), findsNothing);
+      expect(home.assistant.current, isNull);
+      expect(db.revision, revision);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('tap an alternate named match while the mic listens', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(360, 680);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final date = DateTime(2026, 12, 21, 11, 30);
+    await tester.runAsync(
+      () => db.save([
+        Memory(name: '耳机', created: date, raw: '', item: true, place: '在抽屉里'),
+        Memory(
+          name: '运动耳机',
+          created: date,
+          raw: '',
+          item: true,
+          place: '书架',
+          photos: ['${newId()}.jpg'],
+        ),
+      ], at: date),
+    );
+    final revision = db.revision;
+    await tester.pumpWidget(Xiaoyi(db, Cloud(db)));
+    await tester.pumpAndSettle();
+    final home = tester.state<HomeState>(find.byType(Home));
+    home.voice.down(1, Duration.zero, 0);
+    home.voice.up(1, const Duration(milliseconds: 85));
+    await tester.pumpAndSettle();
+    hearing.complete('我的耳机在哪里？');
+    await tester.pumpAndSettle();
+    expect(find.text('请确认物品'), findsOneWidget);
+    speaking.complete(true);
+    await tester.pumpAndSettle();
+    expect(calls.where((e) => e == 'listen'), hasLength(2));
+    await tester.tap(find.byTooltip('选第2个'));
+    await tester.pumpAndSettle();
+    expect(home.voice.paused, isTrue);
+    expect(home.assistant.current?.name, '运动耳机');
+    expect(find.text('查找结果'), findsOneWidget);
+    expect(find.text('运动耳机上次记录在书架。'), findsWidgets);
+    expect(db.revision, revision);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'settings shows a local attempt with time, trigger, audio length and outcome',
+    (tester) async {
+      tester.view.physicalSize = const Size(340, 640);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final at = DateTime.now().toUtc();
+      final bj = at.add(const Duration(hours: 8));
+      await tester.runAsync(() async {
+        final id = await db.beginIatAttempt(
+          at,
+          stamp(bj, time: false),
+          IatSource.next.label,
+          500,
+          () => true,
+        );
+        await db.endIatAttempt(id!, '连接失败 · 已转离线', 1320);
+      });
+      await tester.pumpWidget(Xiaoyi(db, Cloud(db)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('讯飞调用明细'));
+      await tester.pumpAndSettle();
+      await tester.runAsync(() async {
+        await tester.tap(find.text('讯飞调用明细'));
+        await db.iatAttempts();
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('回答后自动接听'), findsOneWidget);
+      expect(find.text('连接失败 · 已转离线'), findsOneWidget);
+      expect(find.text('今日 1 / 500 次'), findsOneWidget);
+      expect(find.text('已发 1.32 秒'), findsOneWidget);
+      expect(find.textContaining(stamp(bj).substring(5)), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

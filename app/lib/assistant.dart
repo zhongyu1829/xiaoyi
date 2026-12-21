@@ -13,11 +13,14 @@ class Reply {
 
   /// Record id to its closest saved photo. Empty values indicate text-only hits.
   final Map<String, String>? photoMatches;
+  final bool lookup;
+  bool get itemResult => lookup || photoMatches != null;
   final bool changed, choose, failed, clarify;
   const Reply(
     this.text, {
     this.ids = const [],
     this.photoMatches,
+    this.lookup = false,
     this.changed = false,
     this.choose = false,
     this.failed = false,
@@ -84,6 +87,7 @@ class Assistant {
   final ComparePhotos? comparePhotos;
   final RequestPreview? requestPreview;
   final _recentChat = <Json>[];
+  ({String question, List<String> ids, int revision})? _selection;
   String focus = '';
   ItemDraft? draft;
   bool _closed = false;
@@ -94,6 +98,7 @@ class Assistant {
   Future<void> close() {
     _closed = true;
     _recentChat.clear();
+    _selection = null;
     focus = '';
     return _discard();
   }
@@ -106,6 +111,7 @@ class Assistant {
   }
 
   Reply attach(String photo, {bool localOnly = false, bool append = false}) {
+    _selection = null;
     if (draft?.search != null) _discard();
     final existing = append ? current : null;
     final pending = draft ??= ItemDraft(
@@ -354,6 +360,31 @@ class Assistant {
 
   List<Memory> _lookup(String text, List<String> keywords) {
     final subject = _subject(text).replaceAll(RegExp('[？?。 ]'), '');
+    // A broad query such as “耳机在哪” should also surface “蓝牙耳机” even
+    // when a record named exactly “耳机” exists. Writes use _named separately.
+    final itemTerm = _key(
+      subject.replaceAll(
+        RegExp(
+          r'帮我找找?|找一下|放在?哪[里儿]?|在哪[里儿]?|哪里|哪儿|上次|以前|之前|原来|现在|到底|找找|找一找|位置|[啊呢吗呀了]',
+        ),
+        '',
+      ),
+    );
+    if (_specific(itemTerm)) {
+      final exact = <Memory>[], related = <Memory>[];
+      for (final m in lib.ordered.where((m) => m.item)) {
+        final names = [
+          m.name,
+          ...m.aliases.split(RegExp(r'[、，,;/；\s]+')),
+        ].map(_key);
+        if (names.contains(itemTerm)) {
+          exact.add(m);
+        } else if (names.any((n) => n.contains(itemTerm))) {
+          related.add(m);
+        }
+      }
+      if (exact.isNotEmpty || related.isNotEmpty) return [...exact, ...related];
+    }
     final items = lib.ordered
         .where(
           (m) =>
@@ -430,13 +461,23 @@ class Assistant {
     if (matches.isEmpty) return const Reply('还没找到相关记录。可以换个名字或地点试试。');
     final m = matches.where((m) => m.id == chosen).firstOrNull ?? matches.first;
     if (chosen == null && m.item && matches.where((e) => e.item).length > 1) {
-      return _choices(matches);
+      focus = '';
+      _awaitingPlace = false;
+      final items = matches.where((e) => e.item).toList();
+      return Reply(
+        '找到${items.length}件相关物品，点选或说「第一个」「第二个」。',
+        ids: items.map((m) => m.id).toList(),
+        choose: true,
+        lookup: true,
+      );
     }
     if (m.item) {
       if (RegExp('以前|之前|原来|原先|历史').hasMatch(t)) {
         final h = m.history;
         return _say(
-          h.length > 1 ? '之前在${h[h.length - 2].path}。' : '目前只记过一次位置。',
+          h.length > 1
+              ? '之前在${Library.placeLabel(h[h.length - 2].path)}。'
+              : '目前只记过一次位置。',
           m,
         );
       }
@@ -459,7 +500,7 @@ class Assistant {
             ? '${m.name}上次借给了${m.borrower}，还没有归还记录。'
             : loc == '待补位置'
             ? '还没记录${m.name}的位置。'
-            : '${m.name}上次记录在 $loc。',
+            : '${m.name}上次记录在$loc。',
         m,
       );
     }
@@ -469,6 +510,39 @@ class Assistant {
     final label = m.notes.isEmpty ? m.raw : m.notes;
     final date = stamp(m.occurred, time: false);
     return _say('$date 的记录，${brief(label, 125)}', m);
+  }
+
+  Future<Reply> _lookupAnswer(
+    String question,
+    List<Memory> matches,
+    String? chosen,
+    bool Function() valid, {
+    required bool local,
+  }) async {
+    final reply = await _answerWithModel(
+      question,
+      _answer(question, matches, chosen),
+      valid,
+      local: local,
+    );
+    if (!valid() ||
+        reply.ids.isEmpty ||
+        lib.get(reply.ids.first)?.item != true) {
+      return reply;
+    }
+    if (reply.choose) {
+      _selection = (
+        question: question,
+        ids: reply.ids,
+        revision: store.revision,
+      );
+    }
+    return Reply(
+      reply.text,
+      ids: reply.ids,
+      choose: reply.choose,
+      lookup: true,
+    );
   }
 
   Future<Reply> _answerWithModel(
@@ -492,7 +566,7 @@ class Assistant {
       return fallback;
     }
     final location = m?.item == true;
-    if (location && !fallback.text.contains('上次记录在 ')) return fallback;
+    if (location && !fallback.text.contains('上次记录在')) return fallback;
     try {
       final response = await cloud.answer(
         question,
@@ -571,6 +645,36 @@ class Assistant {
         );
     if (local) _recentChat.clear();
     final photo = draft;
+    final selection = _selection;
+    _selection = null;
+    if (selection != null && photo?.search == null && !saveNote) {
+      final number = _choice(_trim(raw).replaceAll(RegExp(r'[\s?？]'), ''));
+      if (number != null) {
+        if (selection.revision != store.revision) {
+          return const Reply('记录已更新，请重新查找。');
+        }
+        if (number > selection.ids.length) {
+          _selection = selection;
+          return Reply(
+            '请从这${selection.ids.length}件物品中选一件。',
+            ids: selection.ids,
+            choose: true,
+            lookup: true,
+          );
+        }
+        final row = lib.get(selection.ids[number - 1]);
+        if (row == null || chosen != null && chosen != row.id) {
+          return const Reply('请重新查找。');
+        }
+        return _lookupAnswer(
+          selection.question,
+          [row],
+          row.id,
+          valid,
+          local: true,
+        );
+      }
+    }
     if (photo != null &&
         photo.photos.isNotEmpty &&
         (photo.search != null || photoIntent(raw) != PhotoIntent.other)) {
@@ -745,9 +849,10 @@ class Assistant {
     } else if (query) {
       final results = _lookup(raw, []);
       if (results.isNotEmpty) {
-        return _answerWithModel(
+        return _lookupAnswer(
           raw,
-          _answer(raw, results, chosen),
+          results,
+          chosen,
           valid,
           local: local || queryOnly || chosen != null,
         );
@@ -780,9 +885,10 @@ class Assistant {
           ? (fields['query'] as List).whereType<String>().take(4).toList()
           : <String>[];
       if (failed) return const Reply('联网查询失败，本机没有找到对应记录。', failed: true);
-      return _answerWithModel(
+      return _lookupAnswer(
         raw,
-        _answer(raw, _lookup(raw, words), chosen),
+        _lookup(raw, words),
+        chosen,
         valid,
         local: local || queryOnly || chosen != null,
       );

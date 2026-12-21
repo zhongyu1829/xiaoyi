@@ -13,6 +13,117 @@ class _SettingsState extends State<Settings> {
   Cloud get cloud => home.cloud;
   Xunfei get iat => home.voice.xunfei;
 
+  Future<void> showIatHistory() async {
+    try {
+      final rows = await db.iatAttempts();
+      if (!mounted) return;
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        showDragHandle: true,
+        builder: (c) => SafeArea(
+          top: false,
+          child: SizedBox(
+            height: MediaQuery.sizeOf(c).height * .70,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: inset,
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Text(
+                          '讯飞调用明细',
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 20,
+                          ),
+                        ),
+                      ),
+                      Text(
+                        '今日 ${iat.used} / ${iat.limit} 次',
+                        style: const TextStyle(
+                          color: teal,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(20, 10, 20, 15),
+                  child: Text(
+                    '近 7 天 · 北京时间。仅统计本机尝试连接的次数，实际用量以讯飞控制台为准。不保存录音和文字。',
+                    style: small,
+                  ),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: rows.isEmpty
+                      ? const Center(
+                          child: Text('暂无明细，升级前的调用只有次数', style: small),
+                        )
+                      : ListView.separated(
+                          itemCount: rows.length,
+                          separatorBuilder: (_, __) =>
+                              const Divider(indent: 20, height: 1),
+                          itemBuilder: (_, index) {
+                            final row = rows[index];
+                            final time = DateTime.fromMillisecondsSinceEpoch(
+                              row['at'] as int,
+                              isUtc: true,
+                            ).add(const Duration(hours: 8));
+                            final when =
+                                '${stamp(time).substring(5)}:${time.second.toString().padLeft(2, '0')}';
+                            final outcome =
+                                row['outcome'] as String? ?? '未收到最终结果';
+                            final ms = row['audioMs'] as int?;
+                            return ListTile(
+                              contentPadding: inset,
+                              leading: CircleAvatar(
+                                radius: 18,
+                                backgroundColor: tint,
+                                child: Icon(
+                                  row['source'] == IatSource.next.label
+                                      ? Icons.replay_rounded
+                                      : Icons.mic_none_rounded,
+                                  color: teal,
+                                  size: 21,
+                                ),
+                              ),
+                              title: Text(
+                                row['source'] as String,
+                                style: heavy,
+                              ),
+                              subtitle: Text(outcome, style: small),
+                              trailing: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                crossAxisAlignment: CrossAxisAlignment.end,
+                                children: [
+                                  Text(when, style: small),
+                                  if (ms != null)
+                                    Text(
+                                      '已发 ${(ms / 1000).toStringAsFixed(2)} 秒',
+                                      style: small,
+                                    ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    } catch (e) {
+      if (mounted) home.notice(failure(e));
+    }
+  }
+
   Future<void> configureSpeech() async {
     var appId = '', key = '', secret = '', limit = iat.limit.toString();
     String? error;
@@ -505,6 +616,13 @@ class _SettingsState extends State<Settings> {
                     child: const Text('移除'),
                   ),
                 ),
+              ListTile(
+                leading: const Icon(Icons.history_rounded, color: teal),
+                title: const Text('讯飞调用明细'),
+                subtitle: const Text('查看时间、触发方式和结果', style: small),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: showIatHistory,
+              ),
               if (!iat.enabled)
                 toggle(
                   Icons.mic_none_rounded,

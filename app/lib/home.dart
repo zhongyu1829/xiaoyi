@@ -59,6 +59,33 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
   final input = TextEditingController(), search = TextEditingController();
   final keyboard = FocusNode(), searchBox = FocusNode();
   final turns = <_Turn>[];
+  _Turn? _shown;
+  bool get showingResults =>
+      _shown != null &&
+      turns.isNotEmpty &&
+      _shown == turns.last &&
+      _shown!.revision == db.revision &&
+      !busy;
+  void collapseResults() => setState(() => _shown = null);
+
+  void _chooseResult(_Turn turn, Memory row) {
+    if (busy ||
+        turns.isEmpty ||
+        turn != turns.last ||
+        turn.revision != db.revision) {
+      return;
+    }
+    final pause = voice.active && voice.continuous;
+    if (pause && !voice.paused) voice.end(pause: true);
+    submit(
+      '第${turn.reply.ids.indexOf(row.id) + 1}个',
+      chosen: row.id,
+      private: turn.local,
+      query: turn.query,
+      valid: pause ? () => voice.paused : null,
+    );
+  }
+
   int page = 0;
   DateTime? date;
   bool chat = false, busy = false;
@@ -80,7 +107,13 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
           _handleEntries();
         case 'pcm':
           final data = call.arguments as Map;
-          voice.audio(data['stream'] as int, data['bytes'] as Uint8List);
+          voice.audio(
+            data['stream'] as int,
+            data['bytes'] as Uint8List,
+            speech: data['speech'] == true,
+          );
+        case 'vadOffline':
+          voice.detectorUnavailable(call.arguments as int);
         case 'level':
           voice.updateLevel((call.arguments as num).toDouble());
         case 'ready':
@@ -176,6 +209,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     assistant.close();
     assistant = _newAssistant();
     turns.clear();
+    _shown = null;
     input.clear();
     busy = false;
     chat = false;
@@ -368,6 +402,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
       page = 0;
       chat = true;
       busy = true;
+      _shown = null;
     });
     final record = assistant.current;
     Reply reply;
@@ -422,6 +457,16 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
             local: only,
             query: query,
           ));
+          if (reply.itemResult &&
+              reply.ids.isNotEmpty &&
+              (valid != null ||
+                  reply.choose ||
+                  reply.photoMatches != null ||
+                  reply.ids.any(
+                    (id) => db.library.get(id)?.photos.isNotEmpty == true,
+                  ))) {
+            _shown = turns.last;
+          }
         }
       });
       _handleEntries();
@@ -436,7 +481,11 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
       canPop: !nested,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) {
-          go(0);
+          if (showingResults) {
+            collapseResults();
+          } else {
+            go(0);
+          }
         }
       },
       child: Scaffold(
@@ -959,6 +1008,13 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     ),
   );
   Widget _messages({bool compact = false}) {
+    if (showingResults && compact == voice.active) {
+      return _ResultSheet(
+        key: ObjectKey(_shown!.reply),
+        home: this,
+        turn: _shown!,
+      );
+    }
     return ListView.builder(
       reverse: true,
       padding: const EdgeInsets.fromLTRB(18, 10, 18, 12),
@@ -1003,23 +1059,28 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                 Flexible(child: _bubble(r.text, false)),
               ],
             ),
-            if ((!compact || latest && r.photoMatches != null) &&
-                results.isNotEmpty) ...[
+            if ((!compact || latest && r.itemResult) && results.isNotEmpty) ...[
               const SizedBox(height: 5),
               _cards(
                 results,
                 photoMatches: r.photoMatches,
                 onSelect: r.choose && latest
-                    ? (m) => submit(
-                        r.photoMatches == null
-                            ? turn.input
-                            : '第${results.indexOf(m) + 1}个',
-                        chosen: m.id,
-                        private: turn.local,
-                        query: turn.query,
-                      )
+                    ? (m) => r.itemResult
+                          ? _chooseResult(turn, m)
+                          : submit(
+                              turn.input,
+                              chosen: m.id,
+                              private: turn.local,
+                              query: turn.query,
+                            )
                     : null,
               ),
+              if (latest && r.itemResult)
+                TextButton.icon(
+                  onPressed: busy ? null : () => setState(() => _shown = turn),
+                  icon: const Icon(Icons.open_in_full_rounded, size: 16),
+                  label: const Text('展开结果'),
+                ),
             ],
             if (!compact && latest && r.clarify)
               Wrap(
@@ -1355,6 +1416,9 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
               child: TextField(
                 controller: input,
                 focusNode: keyboard,
+                onTap: () {
+                  if (showingResults) collapseResults();
+                },
                 onChanged: (_) => redraw(),
                 minLines: 1,
                 maxLines: 4,
@@ -1433,64 +1497,91 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
               ),
             ],
           ),
-          ConstrainedBox(
-            constraints: BoxConstraints(
-              maxHeight: MediaQuery.sizeOf(context).height * .30,
-            ),
-            child: SingleChildScrollView(
-              child: Column(
+          if (showingResults)
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  space,
-                  SizedBox(
-                    height: 56,
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: List.generate(
-                        25,
-                        (i) => AnimatedContainer(
-                          duration: const Duration(milliseconds: 108),
-                          height:
-                              5 +
-                              math.sin(i * 1.2).abs() *
-                                  (1 - (i - 12).abs() / 13) *
-                                  (voice.phase == Phase.listening
-                                      ? 9 + voice.level * 42
-                                      : voice.phase == Phase.reading
-                                      ? 23
-                                      : 0),
-                          width: 4,
-                          margin: const EdgeInsets.symmetric(horizontal: 2),
-                          decoration: BoxDecoration(
-                            color: voice.dragCancel ? Colors.red : teal,
-                            borderRadius: BorderRadius.circular(5),
+                  Icon(
+                    voice.paused
+                        ? Icons.pause_circle_outline
+                        : Icons.graphic_eq_rounded,
+                    color: teal,
+                  ),
+                  gap,
+                  Flexible(
+                    child: Text(
+                      voice.paused ? '已暂停 · 点继续接着聊' : title,
+                      style: const TextStyle(
+                        fontSize: 17,
+                        color: teal,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else
+            ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(context).height * .30,
+              ),
+              child: SingleChildScrollView(
+                child: Column(
+                  children: [
+                    space,
+                    SizedBox(
+                      height: 56,
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: List.generate(
+                          25,
+                          (i) => AnimatedContainer(
+                            duration: const Duration(milliseconds: 108),
+                            height:
+                                5 +
+                                math.sin(i * 1.2).abs() *
+                                    (1 - (i - 12).abs() / 13) *
+                                    (voice.phase == Phase.listening
+                                        ? 9 + voice.level * 42
+                                        : voice.phase == Phase.reading
+                                        ? 23
+                                        : 0),
+                            width: 4,
+                            margin: const EdgeInsets.symmetric(horizontal: 2),
+                            decoration: BoxDecoration(
+                              color: voice.dragCancel ? Colors.red : teal,
+                              borderRadius: BorderRadius.circular(5),
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                  space,
-                  Text(
-                    voice.dragCancel ? '松手取消' : title,
-                    style: const TextStyle(
-                      fontSize: 19,
-                      fontWeight: FontWeight.w700,
-                      color: teal,
+                    space,
+                    Text(
+                      voice.dragCancel ? '松手取消' : title,
+                      style: const TextStyle(
+                        fontSize: 19,
+                        fontWeight: FontWeight.w700,
+                        color: teal,
+                      ),
                     ),
-                  ),
-                  if (voice.holding) const Text('松开发送，向上滑动取消', style: small),
-                  if (voice.phase == Phase.listening ||
-                      voice.phase == Phase.thinking)
-                    Text(voice.engine, style: small),
-                  if (voice.paused) const Text('点继续接着聊，或改用打字', style: small),
-                  if (voice.draft.isNotEmpty && voice.phase != Phase.reading)
-                    Padding(
-                      padding: const EdgeInsets.all(12),
-                      child: Text(voice.draft),
-                    ),
-                ],
+                    if (voice.holding) const Text('松开发送，向上滑动取消', style: small),
+                    if (voice.phase == Phase.listening ||
+                        voice.phase == Phase.thinking)
+                      Text(voice.engine, style: small),
+                    if (voice.paused) const Text('点继续接着聊，或改用打字', style: small),
+                    if (voice.draft.isNotEmpty && voice.phase != Phase.reading)
+                      Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Text(voice.draft),
+                      ),
+                  ],
+                ),
               ),
             ),
-          ),
           const SizedBox(height: 12),
           Expanded(child: _messages(compact: true)),
           if (assistant.draft case final draft?)

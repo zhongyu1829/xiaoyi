@@ -99,6 +99,7 @@ class Xunfei {
   IatTurn? start({
     required bool private,
     required void Function(String) report,
+    IatSource source = IatSource.shortcut,
   }) {
     if (private ||
         store.flag('privacy') ||
@@ -107,14 +108,30 @@ class Xunfei {
         store.flag('iatAuth')) {
       return null;
     }
-    return IatTurn._(this, ++_serial, report);
+    return IatTurn._(this, ++_serial, report, source);
   }
+}
+
+enum IatSource {
+  hold('按住说话'),
+  tap('轻点连续对话'),
+  next('回答后自动接听'),
+  resume('点击继续'),
+  shortcut('快捷入口');
+
+  const IatSource(this.label);
+  final String label;
 }
 
 /// A server final result can replace the local transcript once. A partial
 /// transcript, timeout, cancellation or service error never submits a second turn.
 class IatTurn {
-  IatTurn._(this.service, this.id, this.report);
+  IatTurn._(this.service, this.id, this.report, this.source);
+  IatSource source;
+  int? _attempt;
+  int _sentBytes = 0;
+  String _outcome = '已取消';
+  Future<void>? _logging;
   final Xunfei service;
   final int id;
   final void Function(String) report;
@@ -130,7 +147,7 @@ class IatTurn {
   bool get _active => !_done.isCompleted;
   MemoryStore get _store => service.store;
 
-  void audio(int stream, Uint8List bytes) {
+  void audio(int stream, Uint8List bytes, {required bool speech}) {
     if (!_active || stream != id || _frames.isClosed || bytes.isEmpty) return;
     if (_store.flag('privacy') || !service.enabled) {
       cancel();
@@ -145,13 +162,11 @@ class IatTurn {
     if (!_speech.isCompleted) {
       _preRoll.add(bytes);
       if (_preRoll.length > 8) _preRoll.removeAt(0);
-      final samples = ByteData.sublistView(bytes);
-      var audible = 0;
-      for (int i = 0; i + 1 < bytes.length && audible < 8; i += 2) {
-        if (samples.getInt16(i, Endian.little).abs() > 120) audible++;
-      }
-      if (audible < 8) return;
-      _startup = Timer(const Duration(milliseconds: 2400), _fallback);
+      if (!speech) return;
+      _startup = Timer(
+        const Duration(milliseconds: 2400),
+        () => _fallback('连接超时 · 已转离线'),
+      );
       _speech.complete();
       _preRoll.forEach(_frames.add);
       _preRoll.clear();
@@ -174,8 +189,25 @@ class IatTurn {
         cancel();
         return;
       }
-      await _store.setOption('iatCalls-${service.day}', '${service.used + 1}');
-      if (!_active || _store.flag('privacy') || !service.enabled) {
+      final at = service.clock();
+      final day = stamp(at.toUtc().add(const Duration(hours: 8)), time: false);
+      _attempt = await _store.beginIatAttempt(
+        at,
+        day,
+        source.label,
+        service.limit,
+        () =>
+            _active &&
+            service.enabled &&
+            !_store.flag('privacy') &&
+            !service.blocked,
+      );
+      if (_attempt == null) return _fallback('已切换本机离线');
+      if (!_active) {
+        await _writeOutcome();
+        return;
+      }
+      if (_store.flag('privacy') || !service.enabled) {
         cancel();
         return;
       }
@@ -190,10 +222,10 @@ class IatTurn {
       socket.messages.listen(
         _receive,
         onError: (Object _) {
-          if (!_rejected) _fallback();
+          if (!_rejected) _fallback('网络中断 · 已转离线');
         },
         onDone: () {
-          if (!_rejected) _fallback();
+          if (!_rejected) _fallback('连接已断开 · 已转离线');
         },
       );
       var first = true;
@@ -222,6 +254,7 @@ class IatTurn {
             'data': _packet(first ? 0 : 1, base64Encode(frame)),
           }),
         );
+        _sentBytes += frame.length;
         pacing
           ..reset()
           ..start();
@@ -232,7 +265,7 @@ class IatTurn {
       }
     } catch (_) {
       // Never expose an exception containing a signed WebSocket URL to UI or logs.
-      _fallback();
+      _fallback('连接失败 · 已转离线');
     }
   }
 
@@ -263,7 +296,7 @@ class IatTurn {
       if (data['status'] == 2) {
         final order = _segments.keys.toList()..sort();
         final text = order.map((n) => _segments[n]).join().trim();
-        if (text.isEmpty) return _fallback();
+        if (text.isEmpty) return _fallback('未识别到文字 · 已转离线');
         report('讯飞听写');
         _end(text);
         onFinal?.call();
@@ -292,17 +325,29 @@ class IatTurn {
     final text = await _done.future.timeout(
       const Duration(seconds: 3),
       onTimeout: () {
-        _fallback();
+        _fallback('等待结果超时 · 已转离线');
         return null;
       },
     );
+    await _logging;
     return text ?? local;
   }
 
   void _fallback([String reason = '讯飞暂不可用 · 本机离线']) {
     if (!_active) return;
+    _outcome = reason;
     report(reason);
     cancel();
+  }
+
+  Future<void> _writeOutcome() async {
+    final id = _attempt;
+    if (id == null) return;
+    try {
+      await _store.endIatAttempt(id, _outcome, _sentBytes ~/ 32);
+    } catch (_) {
+      // Losing a log update must never replace the transcript or retry a call.
+    }
   }
 
   void cancel() => _end(null);
@@ -312,6 +357,8 @@ class IatTurn {
     _startup?.cancel();
     if (!_speech.isCompleted) _speech.complete();
     _preRoll.clear();
+    if (text != null) _outcome = '讯飞已识别';
+    _logging = _writeOutcome();
     _done.complete(text);
     if (!_frames.isClosed) unawaited(_frames.close());
     _socket?.close();

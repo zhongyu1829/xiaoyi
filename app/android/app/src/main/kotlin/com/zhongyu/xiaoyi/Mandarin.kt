@@ -137,7 +137,11 @@ internal class OfflineMic(context: Context) {
         input.execute {
             if (turn.cancelled) return@execute
             var mic: AudioRecord? = null
+            // If the optional speech detector cannot load, keep Vosk local.
+            var gate = if (stream != null) runCatching { SpeechGate() }.getOrNull() else null
+            fun gateUnavailable() = dispatch { event("vadOffline", stream) }
             try {
+                if (stream != null && gate == null) gateUnavailable()
                 mic = open()
                 val deadline = SystemClock.elapsedRealtime() + 40000
                 while (!turn.stop && SystemClock.elapsedRealtime() < deadline) {
@@ -149,11 +153,18 @@ internal class OfflineMic(context: Context) {
                         turn.ready = true
                         dispatch { event("ready", null) }
                     }
-                    if (stream != null) {
+                    val detector = gate
+                    if (stream != null && detector != null) {
+                        val speech = runCatching { detector.accepts(block, count) }.getOrElse {
+                            runCatching { detector.close() }
+                            gate = null
+                            gateUnavailable()
+                            false
+                        }
                         // 40 ms of 16 kHz mono PCM, copied from the same input as Vosk.
                         val bytes = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
                         bytes.asShortBuffer().put(block, 0, count)
-                        dispatch { event("pcm", mapOf("stream" to stream, "bytes" to bytes.array())) }
+                        dispatch { event("pcm", mapOf("stream" to stream, "bytes" to bytes.array(), "speech" to speech)) }
                     }
                     var peak = 0
                     for (i in 0 until count) peak = maxOf(peak, abs(block[i].toInt()))
@@ -166,6 +177,7 @@ internal class OfflineMic(context: Context) {
             } finally {
                 runCatching { mic?.stop() }
                 mic?.release()
+                runCatching { gate?.close() }
                 turn.frames.offer(ShortArray(0))
             }
         }

@@ -149,16 +149,21 @@ class Library {
     return chain;
   }
 
+  // Older location fields may contain a whole phrase, e.g. “在抽屉里”.
+  // Preserve user data and remove the redundant preposition for display only.
+  static String placeLabel(String text) =>
+      text.trim().replaceFirst(RegExp(r'^(?:放在|在)\s*(?=.+)'), '');
+
   String location(Memory m) {
     if (m.borrower.isNotEmpty) return '${m.borrower} 借用中';
-    final path = <String>[if (m.place.isNotEmpty) m.place];
+    final path = <String>[if (m.place.isNotEmpty) placeLabel(m.place)];
     for (final p in ancestors(m)) {
       path.add(p.name);
       if (p.borrower.isNotEmpty) {
         path.add('${p.borrower} 借用中');
         break;
       }
-      if (p.place.isNotEmpty) path.add(p.place);
+      if (p.place.isNotEmpty) path.add(placeLabel(p.place));
     }
     return path.isEmpty ? '待补位置' : path.reversed.join(' › ');
   }

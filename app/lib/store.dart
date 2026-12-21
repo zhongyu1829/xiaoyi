@@ -42,6 +42,20 @@ class MemoryStore extends ChangeNotifier {
         },
       ),
     );
+    // Existing installations keep their database and today's count. No audio,
+    // transcript, model output, credentials or memory ids enter this local log.
+    await db.execute(
+      'CREATE TABLE IF NOT EXISTS iat_attempts ('
+      'id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, '
+      'source TEXT NOT NULL, outcome TEXT, audioMs INTEGER)',
+    );
+    await db.delete(
+      'iat_attempts',
+      where: 'at < ?',
+      whereArgs: [
+        DateTime.now().subtract(const Duration(days: 7)).millisecondsSinceEpoch,
+      ],
+    );
     final all = await db.query('memories');
     final lib = Library(
       all.map((row) => Memory.from(jsonDecode(row['body'] as String))),
@@ -57,6 +71,68 @@ class MemoryStore extends ChangeNotifier {
   }
 
   Future<void> close() => _db.close();
+
+  Future<int?> beginIatAttempt(
+    DateTime at,
+    String day,
+    String source,
+    int limit,
+    bool Function() active,
+  ) async {
+    final key = 'iatCalls-$day';
+    final attempt = await _db.transaction((tx) async {
+      final counts = await tx.query(
+        'prefs',
+        columns: ['value'],
+        where: 'name = ?',
+        whereArgs: [key],
+      );
+      final count =
+          int.tryParse(counts.firstOrNull?['value'] as String? ?? '') ?? 0;
+      if (!active() || count >= limit) return null;
+      final id = await tx.insert('iat_attempts', {
+        'at': at.millisecondsSinceEpoch,
+        'source': source,
+      });
+      await tx.insert('prefs', {
+        'name': key,
+        'value': '${count + 1}',
+      }, conflictAlgorithm: ConflictAlgorithm.replace);
+      await tx.delete(
+        'iat_attempts',
+        where: 'at < ?',
+        whereArgs: [
+          at.subtract(const Duration(days: 7)).millisecondsSinceEpoch,
+        ],
+      );
+      return (id: id, count: count + 1);
+    });
+    if (attempt == null) return null;
+    _prefs[key] = '${attempt.count}';
+    notifyListeners();
+    return attempt.id;
+  }
+
+  Future<void> endIatAttempt(int id, String outcome, int audioMs) async {
+    await _db.update(
+      'iat_attempts',
+      {'outcome': outcome, 'audioMs': audioMs},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  Future<List<Map<String, Object?>>> iatAttempts({DateTime? asOf}) => _db.query(
+    'iat_attempts',
+    where: 'at >= ?',
+    whereArgs: [
+      (asOf ?? DateTime.now())
+          .subtract(const Duration(days: 7))
+          .millisecondsSinceEpoch,
+    ],
+    orderBy: 'id DESC',
+  );
+
   Future<void> setOption(String name, String value) async {
     await _db.insert('prefs', {
       'name': name,

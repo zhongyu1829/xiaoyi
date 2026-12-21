@@ -115,7 +115,7 @@ void main() {
       await db.setOption('cloud', '1');
       bot.attach(query.path);
       final answer = await bot.turn('这个东西我之前放在哪里了？');
-      expect(answer.text, contains('转接头上次记录在 卧室衣柜 › 蓝盒子'));
+      expect(answer.text, contains('转接头上次记录在卧室衣柜 › 蓝盒子'));
       expect(answer.photoMatches, {row.id: second});
       expect((await bot.turn('那它以前呢')).text, contains('书房 › 蓝盒子'));
       await bot.turn('保存');
@@ -334,6 +334,79 @@ void main() {
       expect(previews, 0);
       expect(requests, isEmpty);
       expect(await query.exists(), isFalse);
+    },
+  );
+
+  test(
+    'find by spoken name includes exact, partial and alternate names, then chooses without a write',
+    () async {
+      final a = item('耳机', place: '在抽屉里', photos: [first]);
+      final b = item('蓝牙耳机', place: '书架', photos: [second]);
+      final c = item('旅行套装', aliases: '运动耳机', place: '柜子');
+      await db.save([a, b, c]);
+      final revision = db.revision;
+      final r = await bot.turn('我的耳机在哪里？');
+      expect(r.itemResult, isTrue);
+      expect(r.choose, isTrue);
+      expect(r.ids.first, a.id);
+      expect(r.ids, unorderedEquals([a.id, b.id, c.id]));
+      expect((await bot.turn('第九个')).choose, isTrue);
+      final selected = await bot.turn('第一个。');
+      expect(selected.text, '耳机上次记录在抽屉里。');
+      expect(selected.ids, [a.id]);
+      expect(bot.current?.photos, [first]);
+      expect(bot.current?.place, '在抽屉里');
+      expect((await bot.turn('蓝牙耳机在哪里？')).ids, [b.id]);
+      expect(db.revision, revision);
+      expect(scans, 0);
+      expect(requests, isEmpty);
+    },
+  );
+
+  test('numbered selection expires when the saved records change', () async {
+    await db.save([item('白色耳机'), item('耳机')]);
+    expect((await bot.turn('我的耳机在哪里？')).choose, isTrue);
+    await db.save([item('新耳机')]);
+    expect((await bot.turn('第二个')).text, contains('记录已更新'));
+    expect(bot.current, isNull);
+  });
+
+  test(
+    'uncertain visual matches show up to three best photos for confirmation',
+    () async {
+      final files = List.generate(5, (_) => '${newId()}.jpg');
+      final items = [
+        for (final file in files) item('小物', place: '抽屉里', photos: [file]),
+      ];
+      await db.save(items);
+      final revision = db.revision;
+      similarities = Map.fromIterables(files, [.60, .57, .65, .64, .54]);
+      bot.attach(query.path);
+      final r = await bot.turn('找位置');
+      expect(r.choose, isTrue);
+      expect(r.text, contains('请核对照片'));
+      expect(r.text, isNot(contains('抽屉里')));
+      expect(r.ids, [items[2].id, items[3].id, items[0].id]);
+      expect(bot.focus, isEmpty);
+      expect((await bot.turn('第二个')).ids, [items[3].id]);
+      expect(db.revision, revision);
+      expect(scans, 1);
+    },
+  );
+
+  test(
+    'one weak candidate requires confirmation and unrelated photographs stay hidden',
+    () async {
+      final a = item('收纳袋', place: '衣柜', photos: [first]);
+      final b = item('移动电源', photos: [second]);
+      await db.save([a, b]);
+      similarities = {first: .55, second: .54};
+      bot.attach(query.path);
+      final r = await bot.turn('找位置');
+      expect(r.ids, [a.id]);
+      expect(r.choose, isTrue);
+      expect(bot.focus, isEmpty);
+      expect((await bot.turn('确认')).text, contains('衣柜'));
     },
   );
 }
