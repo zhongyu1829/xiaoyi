@@ -17,6 +17,32 @@ class ItemDraft {
   final source = <String>[];
   String name = '', place = '', notes = '';
   bool local = false;
+  _ItemField? _lastField;
+  String? _previousName;
+  void resetEdit() {
+    _lastField = null;
+    _previousName = null;
+  }
+
+  Reply rename(String value, String raw) {
+    if (name == value) return Reply('名称已经是「$name」。${prompt()}');
+    _previousName = name;
+    name = value;
+    _lastField = _ItemField.name;
+    source.add(raw);
+    return Reply('名称已改为「$name」。${prompt()}', renamed: true);
+  }
+
+  Reply undoRename() {
+    if (_previousName == null || _lastField != _ItemField.name) {
+      return const Reply('当前草稿没有可撤销的改名。');
+    }
+    name = _previousName!;
+    if (source.isNotEmpty) source.removeLast();
+    resetEdit();
+    return Reply('已撤销改名。${prompt()}');
+  }
+
   bool get hasPlace =>
       place.isNotEmpty ||
       base != null &&
@@ -25,10 +51,10 @@ class ItemDraft {
               base!.borrower.isNotEmpty);
 
   static final _thing = RegExp(
-    r'手机|充电器|充电宝|平板|耳机|衣服|外套|转接头|手表|相机|硬盘|钥匙|钱包|背包|水杯|眼镜|护照|票据|证件|电池|遥控器|数据线|螺丝刀|银行卡|身份证|玩具|水壶|笔记本|电脑|雨伞|卡片|盒子|配件|书包|合同|药品|收纳箱',
+    r'鼠标|键盘|手机|充电器|充电宝|平板|耳机|衣服|外套|转接头|手表|相机|硬盘|钥匙|钱包|背包|水杯|眼镜|护照|票据|证件|电池|遥控器|数据线|螺丝刀|银行卡|身份证|玩具|水壶|笔记本|电脑|雨伞|卡片|盒子|配件|书包|合同|药品|收纳箱',
   );
   static final _intro = RegExp(
-    r'^(?:这个是|这是|它是|它叫|这个叫|它的名字是|名字叫|名称是|叫做|叫|是|我有|我要记一下|帮我记一下|记一下|记住|记下|物品是|名字改成|改名为|名称改成|名叫|我的|一个|一把|一台|一部|一张|一副|这是一件|一件|，| )+',
+    r'^(?:(?:他|她|它|这个|这件东西)?的?(?:名字|名称)(?:叫做|叫|是|改成|改为)|这个是|这是|它是|它叫|他叫|这个叫|叫做|叫|是|我有|我要记一下|帮我记一下|记一下|记住|记下|物品是|名字改成|改名为|名称改成|名叫|我的|一个|一把|一台|一部|一张|一副|这是一件|一件|，| )+',
   );
   static final _where = RegExp(
     r'^(?:我|就|准备|打算|把它|它|这件|位置是|位置改成|位置在|改到|改成|放在|放到了?|放进了?|放入|放到|收在|放回|放|在|搁在|移到|搬到|挪到|了|，| )+',
@@ -91,6 +117,8 @@ class ItemDraft {
     if (RegExp('^(说错了|刚才说错了|不对|改一下|改个名字)').hasMatch(input)) {
       return const Reply('可以说「名字改成…」或「位置改成…」。');
     }
+    final oldName = name, oldPlace = place, oldNotes = notes;
+    resetEdit();
     if (note != null &&
         (name.isNotEmpty && parts == null ||
             input.startsWith('补充') ||
@@ -122,6 +150,14 @@ class ItemDraft {
       name = named;
     } else {
       notes = [if (notes.isNotEmpty) notes, input].join('\n');
+    }
+    if (oldName != name && place == oldPlace && notes == oldNotes) {
+      _lastField = _ItemField.name;
+      _previousName = oldName;
+    } else if (oldName == name && place != oldPlace) {
+      _lastField = _ItemField.place;
+    } else if (oldNotes != notes) {
+      _lastField = _ItemField.notes;
     }
     source.add(input);
     return Reply(prompt());

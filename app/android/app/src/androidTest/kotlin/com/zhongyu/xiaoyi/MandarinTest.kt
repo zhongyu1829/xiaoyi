@@ -43,6 +43,18 @@ class MandarinTest {
         assertEquals("第二个", text)
     }
 
+    @Test fun nameAPhoto() {
+        val text = decodeFixture("photo-name.wav")
+        android.util.Log.i("XiaoyiFixture", "photo-name: $text")
+        assertTrue("Synthetic phrase decoded as $text", Regex("[他它她]的名字叫鼠标[二2而儿尔]").matches(text))
+    }
+
+    @Test fun correctAPhotoName() {
+        val text = decodeFixture("photo-fix.wav")
+        android.util.Log.i("XiaoyiFixture", "photo-fix: $text")
+        assertTrue("Synthetic phrase decoded as $text", Regex("不对是鼠标[三3]").matches(text))
+    }
+
     private fun decodeFixture(fixture: String): String {
         // Optional, local synthesized fixture. No actual user audio in the project.
         val assets = instrumentation.context.assets

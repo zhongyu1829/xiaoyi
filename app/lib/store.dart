@@ -6,6 +6,15 @@ import 'package:sqflite/sqflite.dart';
 import 'conversations.dart';
 import 'memory.dart';
 
+enum AssistantMode {
+  economy('经济', '明确指令在本机处理，复杂问题按已配置的模型处理。'),
+  smart('智能', '用千问理解当前物品和更正意图，默认 Flash，可选 Plus。启用联网 AI 后可能产生费用。'),
+  offline('离线', '只用内置听写、本机规则和本机图片比对。暂停讯飞、系统听写和联网 AI，保留本机对话记录。');
+
+  const AssistantMode(this.label, this.description);
+  final String label, description;
+}
+
 /// One writer per library. Changes are staged on copies, checked, then committed
 /// together with the position snapshots of all affected descendants.
 class MemoryStore extends ChangeNotifier {
@@ -29,6 +38,10 @@ class MemoryStore extends ChangeNotifier {
       _prefs[name] ?? fallback;
   bool flag(String name, [bool fallback = false]) =>
       option(name, fallback ? '1' : '0') == '1';
+  AssistantMode get mode =>
+      AssistantMode.values.where((m) => m.name == option('mode')).firstOrNull ??
+      AssistantMode.economy;
+  bool get forceOffline => flag('privacy') || mode == AssistantMode.offline;
   File file(String name) => File(p.join(media.path, name));
 
   static Future<MemoryStore> open(
@@ -269,6 +282,28 @@ class MemoryStore extends ChangeNotifier {
       changed.add(row.id);
     }
     await _transaction(next, changed);
+  }
+
+  /// A new container label changes the displayed path of its contents,
+  /// but none of those objects have moved.
+  Future<void> renameItem(
+    Memory original,
+    String name, {
+    required bool local,
+  }) async {
+    if (!original.item ||
+        !identical(library.get(original.id), original) ||
+        name.trim().isEmpty ||
+        name.runes.length > 48) {
+      throw MemoryError('请重新确认物品和名称');
+    }
+    final renamed = original.copy()
+      ..name = name.trim()
+      ..updated = DateTime.now()
+      ..private = original.private || local;
+    final next = Library(library.entries.values);
+    next.entries[original.id] = renamed;
+    await _transaction(next, {original.id});
   }
 
   Future<void> remove(String id) async {

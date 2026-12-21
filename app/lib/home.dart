@@ -2,6 +2,7 @@ part of 'main.dart';
 
 typedef _Turn = ({
   String input,
+  ChatInput kind,
   String? photo,
   Reply reply,
   int revision,
@@ -70,7 +71,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     if (mounted) _handleEntries();
   }
 
-  void _append(_Turn turn, ChatInput kind) {
+  void _append(_Turn turn) {
     turns.add(turn);
     if (turn.local || db.flag('privacy') || assistant.draft?.local == true) {
       return;
@@ -103,7 +104,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
       db.conversations
           .add(
             session: _session,
-            kind: kind,
+            kind: turn.kind,
             question: turn.input,
             answer: lines.join('\n'),
             photos: files,
@@ -342,12 +343,13 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
       chat = true;
       _append((
         input: '',
+        kind: ChatInput.photo,
         photo: file,
         reply: reply,
         revision: db.revision,
         local: local,
         query: false,
-      ), ChatInput.photo);
+      ));
     });
     unawaited(voice.prompt(reply.text));
   }
@@ -386,12 +388,13 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
           chat = true;
           _append((
             input: raw ?? '',
+            kind: incoming.isNotEmpty ? ChatInput.photo : ChatInput.text,
             photo: null,
             reply: reply,
             revision: db.revision,
             local: local,
             query: false,
-          ), incoming.isNotEmpty ? ChatInput.photo : ChatInput.text);
+          ));
         });
       } else {
         message(context, '已保存更改', undo: undoAction());
@@ -438,6 +441,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     String text, {
     String? chosen,
     ChatInput kind = ChatInput.text,
+    String? correctedName,
     bool? private,
     bool query = false,
     bool saveNote = false,
@@ -467,7 +471,9 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     final record = assistant.current;
     Reply reply;
     try {
-      if (pending == null &&
+      if (correctedName != null) {
+        reply = await owner.correctName(correctedName, localOnly: only);
+      } else if (pending == null &&
           record != null &&
           record.photos.isNotEmpty &&
           photoIntent(content) == PhotoIntent.identify) {
@@ -491,6 +497,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
       } else {
         reply = await owner.turn(
           content,
+          spokenInput: kind == ChatInput.voice,
           localOnly: only,
           queryOnly: query,
           saveNote: saveNote,
@@ -511,12 +518,13 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
               assistant.draft?.local == true;
           _append((
             input: content,
+            kind: kind,
             photo: null,
             reply: reply,
             revision: db.revision,
             local: only,
             query: query,
-          ), kind);
+          ));
           if (reply.itemResult &&
               reply.ids.isNotEmpty &&
               (valid != null ||
@@ -756,13 +764,13 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
           ),
           const SizedBox(height: 5),
           Text(
-            '${local
-                ? '仅本机'
-                : voice.xunfei.enabled
+            '${local ? '仅本机' : '${db.mode.label}模式'}  ·  ${voice.xunfei.enabled
                 ? voice.xunfei.status
-                : cloud.enabled
-                ? '联网 AI'
-                : '本机记忆'}  ·  语音播报已${voice.audible ? '开启' : '关闭'}',
+                : db.forceOffline
+                ? '内置听写'
+                : db.flag('system')
+                ? '系统听写'
+                : '本机听写'}  ·  播报已${voice.audible ? '开启' : '关闭'}',
             style: small,
             textAlign: TextAlign.center,
           ),
@@ -1097,6 +1105,11 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (turn.kind == ChatInput.voice)
+              const Align(
+                alignment: Alignment.centerRight,
+                child: Text('语音转写', style: small),
+              ),
             if (turn.input.isNotEmpty) _bubble(turn.input, true),
             if (showPhoto && !compact)
               Align(
@@ -1173,7 +1186,38 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                   ),
                 ],
               ),
-            if (!compact && latest && r.changed && db.canUndo)
+            if (latest && !r.choose && (r.proposedName != null || r.renamed))
+              Wrap(
+                children: [
+                  if (r.proposedName != null)
+                    TextButton.icon(
+                      onPressed: busy
+                          ? null
+                          : () => _applyNameEdit('确认改名', turn),
+                      icon: const Icon(Icons.check_rounded, size: 17),
+                      label: const Text('确认改名'),
+                    ),
+                  TextButton.icon(
+                    onPressed: busy ? null : () => _fixName(turn),
+                    icon: const Icon(Icons.edit_outlined, size: 17),
+                    label: const Text('纠正名称'),
+                  ),
+                  if (r.proposedName != null)
+                    TextButton(
+                      onPressed: busy ? null : () => _applyNameEdit('取消', turn),
+                      child: const Text('取消'),
+                    )
+                  else
+                    TextButton.icon(
+                      onPressed: busy
+                          ? null
+                          : () => _applyNameEdit('撤销改名', turn),
+                      icon: const Icon(Icons.undo, size: 17),
+                      label: const Text('撤销改名'),
+                    ),
+                ],
+              )
+            else if (!compact && latest && r.changed && db.canUndo)
               Align(
                 alignment: Alignment.centerRight,
                 child: TextButton.icon(
@@ -1370,6 +1414,77 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     );
   }
 
+  void _applyNameEdit(String text, _Turn turn, {String? correctedName}) {
+    if (turns.isEmpty ||
+        turns.last != turn ||
+        db.revision != turn.revision ||
+        busy) {
+      return;
+    }
+    if (turn.reply.ids.isNotEmpty && assistant.focus != turn.reply.ids.first) {
+      notice('当前物品已改变，请重新选择');
+      return;
+    }
+    final pause = voice.active && voice.continuous;
+    if (pause && !voice.paused) voice.end(pause: true);
+    submit(
+      text,
+      correctedName: correctedName,
+      private: turn.local,
+      valid: pause ? () => voice.paused : null,
+    );
+  }
+
+  Future<void> _fixName(_Turn turn) async {
+    voice.end(pause: voice.continuous);
+    var value =
+        turn.reply.proposedName ??
+        assistant.draft?.name ??
+        assistant.current?.name ??
+        '';
+    final corrected = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('纠正名称'),
+        scrollable: true,
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '${turn.kind == ChatInput.voice ? '语音转写' : '原话'} · ${turn.input}',
+              style: small,
+            ),
+            space,
+            TextFormField(
+              initialValue: value,
+              autofocus: true,
+              maxLength: 48,
+              decoration: const InputDecoration(labelText: '物品名称'),
+              onChanged: (text) => value = text,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, value.trim()),
+            child: const Text('只改名称'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted || corrected == null) return;
+    if (corrected.isEmpty) {
+      notice('请填写物品名称');
+      return;
+    }
+    _applyNameEdit('名字改成$corrected', turn, correctedName: corrected);
+  }
+
   Future<void> editDraft(ItemDraft draft) async {
     voice.end();
     var name = draft.name, place = draft.place, notes = draft.notes;
@@ -1419,6 +1534,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
       return;
     }
     setState(() {
+      draft.resetEdit();
       draft.name = name;
       draft.place = place;
       draft.notes = notes;
@@ -1453,8 +1569,10 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
             label: Text(
               local
                   ? '仅本机'
+                  : db.forceOffline
+                  ? '离线模式'
                   : cloud.enabled
-                  ? '联网 AI'
+                  ? '${db.mode.label}模式'
                   : voice.xunfei.enabled
                   ? '讯飞优先'
                   : '本机处理',

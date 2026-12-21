@@ -292,7 +292,11 @@ class _ResultSheet extends StatelessWidget {
                                 gap,
                                 Expanded(
                                   child: Text(
-                                    reply.choose ? '请确认物品' : '查找结果',
+                                    reply.proposedName != null
+                                        ? '请选择要改名的物品'
+                                        : reply.choose
+                                        ? '请确认物品'
+                                        : '查找结果',
                                     style: const TextStyle(
                                       fontSize: 17,
                                       fontWeight: FontWeight.bold,

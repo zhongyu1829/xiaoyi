@@ -242,6 +242,62 @@ class _SettingsState extends State<Settings> {
     }
   }
 
+  Future<void> selectMode() async {
+    final choice = await showModalBottomSheet<AssistantMode>(
+      context: context,
+      useSafeArea: true,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheet) => SafeArea(
+        top: false,
+        child: ListView(
+          shrinkWrap: true,
+          padding: const EdgeInsets.fromLTRB(8, 0, 8, 20),
+          children: [
+            const Padding(
+              padding: inset,
+              child: Text(
+                '选择助手模式',
+                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
+              ),
+            ),
+            space,
+            for (final mode in AssistantMode.values)
+              ListTile(
+                leading: Icon(switch (mode) {
+                  AssistantMode.economy => Icons.eco_outlined,
+                  AssistantMode.smart => Icons.auto_awesome_outlined,
+                  AssistantMode.offline => Icons.cloud_off_outlined,
+                }),
+                title: Text('${mode.label}模式', style: heavy),
+                subtitle: Text(mode.description),
+                trailing: mode == db.mode
+                    ? const Icon(Icons.check_circle, color: teal)
+                    : null,
+                onTap: () => Navigator.pop(sheet, mode),
+              ),
+            const Divider(),
+            const Padding(
+              padding: inset,
+              child: Text(
+                '智能模式可发送本轮原话、当前物品名、是否已有位置和上次修改的字段。照片仍需单独确认。隐私模式和「仅本机」始终优先。',
+                style: small,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || choice == null || choice == db.mode) return;
+    await db.setOption('mode', choice.name);
+    if (!mounted) return;
+    if (db.flag('privacy')) {
+      home.notice('已切换，隐私模式仍然只用本机');
+    } else if (choice == AssistantMode.smart && !cloud.configured) {
+      home.notice('开启下方「联网 AI」后可用千问，目前使用本机');
+    }
+  }
+
   Future<void> selectModel({required bool answer}) async {
     final current = answer ? cloud.answering : cloud.understanding;
     final selection = await showDialog<String>(
@@ -256,7 +312,7 @@ class _SettingsState extends State<Settings> {
             Text(
               answer
                   ? '选联网模型后，可发送问题、本页最近两轮闲聊和命中的非私密生活摘要。物品位置由手机填入。每轮可能增加一次收费请求。'
-                  : '用于理解口语、提取检索词、整理记录和经确认的识图。简单指令优先在手机处理。',
+                  : '用于理解口语、提取检索词、整理记录和经确认的识图。智能模式还会参考当前物品和上次修改字段。',
               style: small,
             ),
             space,
@@ -595,7 +651,7 @@ class _SettingsState extends State<Settings> {
               toggle(
                 Icons.graphic_eq_rounded,
                 '讯飞双引擎',
-                iat.enabled,
+                iat.selected,
                 (v) async {
                   if (v) {
                     await configureSpeech();
@@ -603,7 +659,9 @@ class _SettingsState extends State<Settings> {
                     await db.setOption('iat', '0');
                   }
                 },
-                note: iat.enabled ? iat.status : '联网优先讯飞，失败自动使用本机结果',
+                note: db.forceOffline || iat.enabled
+                    ? iat.status
+                    : '联网优先讯飞，失败自动使用本机结果',
               ),
               if (iat.configured)
                 ListTile(
@@ -623,7 +681,7 @@ class _SettingsState extends State<Settings> {
                 trailing: const Icon(Icons.chevron_right),
                 onTap: showIatHistory,
               ),
-              if (!iat.enabled)
+              if (!iat.selected)
                 toggle(
                   Icons.mic_none_rounded,
                   '优先使用系统识别',
@@ -640,7 +698,9 @@ class _SettingsState extends State<Settings> {
                     }
                     await db.setOption('system', v ? '1' : '0');
                   },
-                  note: '默认使用内置中文识别。系统识别启动失败时自动切回内置识别。',
+                  note: db.forceOffline
+                      ? '当前只使用内置离线中文识别'
+                      : '默认使用内置中文识别。系统识别启动失败时自动切回内置识别。',
                 ),
             ],
           ),
@@ -649,6 +709,15 @@ class _SettingsState extends State<Settings> {
         panel(
           Column(
             children: [
+              ListTile(
+                leading: const Icon(Icons.tune_rounded),
+                title: const Text('助手模式'),
+                subtitle: Text(
+                  '${db.mode.label}模式${cloud.smart && !cloud.configured ? ' · 待开启联网 AI' : ''}',
+                ),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: selectMode,
+              ),
               toggle(
                 Icons.cloud_outlined,
                 '联网 AI',
@@ -660,7 +729,11 @@ class _SettingsState extends State<Settings> {
                     db.setOption('cloud', '0');
                   }
                 },
-                note: db.flag('privacy') ? '隐私模式已暂停所有联网请求' : '使用阿里云百炼北京地域密钥',
+                note: db.flag('privacy')
+                    ? '隐私模式已暂停所有联网请求'
+                    : db.forceOffline
+                    ? '离线模式已暂停所有联网请求'
+                    : '使用阿里云百炼北京地域密钥',
               ),
               ListTile(
                 leading: const Icon(Icons.psychology_outlined, color: teal),

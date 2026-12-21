@@ -39,7 +39,7 @@ class VoiceSession extends ChangeNotifier {
   IatTurn? _relay;
   String engine = '本机离线';
   void audio(int stream, Uint8List pcm, {required bool speech}) {
-    if (_listening && !localOnly && !store.flag('privacy')) {
+    if (_listening && !localOnly && !store.forceOffline) {
       _relay?.audio(stream, pcm, speech: speech);
     }
   }
@@ -219,7 +219,7 @@ class VoiceSession extends ChangeNotifier {
       do {
         draft = '';
         level = 0;
-        final private = localOnly || store.flag('privacy');
+        final private = localOnly || store.forceOffline;
         final useSystem = !private && !xunfei.enabled && store.flag('system');
         final relay = xunfei.start(
           private: private,

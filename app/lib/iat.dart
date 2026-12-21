@@ -84,10 +84,12 @@ class Xunfei {
       (int.tryParse(store.option('iatLimit')) ?? 500).clamp(1, 500);
   int get used => int.tryParse(store.option('iatCalls-$day')) ?? 0;
   bool get configured => store.flag('iatConfigured');
-  bool get enabled => configured && store.flag('iat');
+  bool get selected => configured && store.flag('iat');
+  bool get enabled => selected && !store.forceOffline;
   bool get blocked => store.option('iatBlocked') == day || used >= limit;
   String get status {
     if (store.flag('privacy')) return '隐私模式 · 仅离线';
+    if (store.forceOffline) return '离线模式 · 内置听写';
     if (!enabled) return '本机离线';
     if (used >= limit || store.option('iatBlocked') == day) {
       return '今日额度已到上限 · 离线';

@@ -5,6 +5,7 @@ import 'memory.dart';
 import 'store.dart';
 
 part 'draft.dart';
+part 'item_edits.dart';
 part 'photo_lookup.dart';
 
 class Reply {
@@ -14,6 +15,8 @@ class Reply {
   /// Record id to its closest saved photo. Empty values indicate text-only hits.
   final Map<String, String>? photoMatches;
   final bool lookup;
+  final bool renamed;
+  final String? proposedName;
   bool get itemResult => lookup || photoMatches != null;
   final bool changed, choose, failed, clarify;
   const Reply(
@@ -21,6 +24,8 @@ class Reply {
     this.ids = const [],
     this.photoMatches,
     this.lookup = false,
+    this.renamed = false,
+    this.proposedName,
     this.changed = false,
     this.choose = false,
     this.failed = false,
@@ -88,6 +93,8 @@ class Assistant {
   final RequestPreview? requestPreview;
   final _recentChat = <Json>[];
   ({String question, List<String> ids, int revision})? _selection;
+  _RenameChoices? _renameChoices;
+  ({String id, int revision, _ItemField field, bool canUndoName})? _lastEdit;
   String focus = '';
   ItemDraft? draft;
   bool _closed = false;
@@ -99,6 +106,8 @@ class Assistant {
     _closed = true;
     _recentChat.clear();
     _selection = null;
+    _renameChoices = null;
+    _lastEdit = null;
     focus = '';
     return _discard();
   }
@@ -112,6 +121,8 @@ class Assistant {
 
   Reply attach(String photo, {bool localOnly = false, bool append = false}) {
     _selection = null;
+    _renameChoices = null;
+    _lastEdit = null;
     if (draft?.search != null) _discard();
     final existing = append ? current : null;
     final pending = draft ??= ItemDraft(
@@ -124,6 +135,7 @@ class Assistant {
 
   Reply afterEditor(Memory row) {
     focus = row.id;
+    _lastEdit = null;
     _awaitingPlace = row.item && lib.location(row) == '待补位置';
     return Reply(
       _awaitingPlace ? '已保存。你准备把它放在哪里？' : '记下了，可以接着补充或提问。',
@@ -170,8 +182,10 @@ class Assistant {
       );
       committed = reply.changed;
       if (committed) {
+        final field = pending._lastField;
         await _discard();
         _awaitingPlace = lib.location(current!) == '待补位置';
+        if (field != null) _markChange(field);
       }
       return reply;
     } finally {
@@ -344,6 +358,10 @@ class Assistant {
     }
     await store.save([...containers, ...rows]);
     focus = rows.last.id;
+    _lastEdit = null;
+    if (moves.length == 1 && moves.single.where.isNotEmpty) {
+      _markChange(_ItemField.place);
+    }
     final messages = rows.map(
       (m) => m.borrower.isNotEmpty
           ? '${m.name}已借给${m.borrower}'
@@ -604,8 +622,30 @@ class Assistant {
     }
   }
 
+  /// A value from the name-only dialog is never interpreted as an utterance.
+  Future<Reply> correctName(String value, {required bool localOnly}) async {
+    final name = value.trim();
+    final pending = draft;
+    if (_closed ||
+        pending?.search != null ||
+        name.isEmpty ||
+        name.runes.length > 48) {
+      return const Reply('请重新确认物品和名称。');
+    }
+    final local = localOnly || store.flag('privacy');
+    _renameChoices = null;
+    if (pending != null) {
+      pending.local = pending.local || local;
+      return pending.rename(name, '名字改成$name');
+    }
+    final row = current;
+    if (row == null || !row.item) return const Reply('请先选中要修改的物品。');
+    return _rename(row, name, local);
+  }
+
   Future<Reply> turn(
     String input, {
+    bool spokenInput = false,
     bool localOnly = false,
     bool queryOnly = false,
     bool saveNote = false,
@@ -647,6 +687,16 @@ class Assistant {
     final photo = draft;
     final selection = _selection;
     _selection = null;
+    final picking = _renameChoices;
+    _renameChoices = null;
+    if (picking != null &&
+        !query &&
+        !saveNote &&
+        identical(picking.draft, photo)) {
+      final selected = _resolveRename(picking, raw, chosen, local, spokenInput);
+      if (selected != null) return selected;
+    }
+    if (query || saveNote) _lastEdit = null;
     if (selection != null && photo?.search == null && !saveNote) {
       final number = _choice(_trim(raw).replaceAll(RegExp(r'[\s?？]'), ''));
       if (number != null) {
@@ -678,6 +728,9 @@ class Assistant {
     if (photo != null &&
         photo.photos.isNotEmpty &&
         (photo.search != null || photoIntent(raw) != PhotoIntent.other)) {
+      if (photo.search != null && _nameCommand(_trim(raw)) != null) {
+        return const Reply('当前正在找物。请打开确认过的物品详情修改名称。');
+      }
       return _photoTurn(
         photo,
         raw,
@@ -697,6 +750,7 @@ class Assistant {
       final fallback = RegExp('谢谢|再见').hasMatch(raw)
           ? '不客气。'
           : '我在。你想记点什么，还是找一件东西？';
+      _lastEdit = null;
       return _answerWithModel(
         raw,
         Reply(fallback),
@@ -728,19 +782,32 @@ class Assistant {
         ).hasMatch(spoken)) {
           return _saveDraft(pending, valid);
         }
-        return pending.answer(spoken);
       }
+      final edit = await _editItem(
+        spoken,
+        local,
+        valid,
+        spokenInput,
+        candidates: selection?.revision == store.revision
+            ? selection?.ids
+            : null,
+      );
+      if (edit != null) return edit;
+      if (!valid() || !identical(pending, draft)) return const Reply('已取消');
+      if (pending != null) return pending.answer(spoken);
+      _lastEdit = null;
       if (RegExp(r'^(保存|确认保存|保存吧|就这样|记下|记下吧)$').hasMatch(spoken)) {
         return Reply(current == null ? '还没有待保存的内容。' : '这条记录已经保存了。');
       }
       final focused = current;
       final extra = RegExp(
-        r'^(?:备注(?:一下|为|是)?|补充(?:一下|说明)?|再加一句|它的颜色是|它是|颜色是|型号是)[，,：: ]*(.+)$',
+        r'^(?:备注(?:一下|为|是)?|补充(?:一下|说明)?|再加一句|它的颜色是|它是|颜色是|型号是|记个说明)[，,：: ]*(.+)$',
       ).firstMatch(spoken);
       if (focused != null && extra != null && !_place.hasMatch(spoken)) {
         final row = focused.copy()..private = focused.private || local;
         row.notes = [if (row.notes.isNotEmpty) row.notes, extra[1]!].join('\n');
         await store.save([row]);
+        if (row.item) _markChange(_ItemField.notes);
         return _say('已经补充到「${brief(row.name, 16)}」。', row, change: true);
       }
       if (_awaitingPlace &&
@@ -775,21 +842,16 @@ class Assistant {
         if (m == null) return const Reply('请先选中需要更正的记录。');
         final value = _trim(fix[1]!);
         if (value.isEmpty) return const Reply('请说一下要更正的内容。');
-        if (m.item) {
-          m.place = _dest(value);
-          m.parent = '';
-          m.borrower = '';
+        if (m.item) return const Reply('想更正名称还是位置？请说「名字改成…」或「位置改成…」。');
+        final v = amountIn(value);
+        if (v != null) {
+          m.cents = v;
+          m.notes = m.notes.replaceFirst(_money, m.amount);
+          m.name = m.name.replaceFirst(_money, m.amount);
         } else {
-          final v = amountIn(value);
-          if (v != null) {
-            m.cents = v;
-            m.notes = m.notes.replaceFirst(_money, m.amount);
-            m.name = m.name.replaceFirst(_money, m.amount);
-          } else {
-            m.notes = value;
-          }
-          m.corrections.add('${stamp(time)}  $value');
+          m.notes = value;
         }
+        m.corrections.add('${stamp(time)}  $value');
         m.private = m.private || local;
         await store.save([m], correction: true);
         return _say('已经更正。', m, change: true);
@@ -863,7 +925,12 @@ class Assistant {
     bool failed = false;
     if (!saveNote && !local && cloud.enabled) {
       try {
-        fields = await cloud.understand(raw, localOnly: local);
+        fields = await cloud.understand(
+          raw,
+          localOnly: local,
+          combineAnswer: !queryOnly,
+          preferAnswerModel: query,
+        );
       } catch (_) {
         failed = true;
       }
@@ -872,6 +939,18 @@ class Assistant {
     if (fields['chat'] == true &&
         !queryOnly &&
         !RegExp('放哪|在哪|之前|上次|记得|我.{0,10}哪|借给谁|多少钱').hasMatch(raw)) {
+      if (cloud.smart) {
+        final text = fields['answer'];
+        if (cloud.canAnswer &&
+            text is String &&
+            text.trim().isNotEmpty &&
+            text.length <= 200) {
+          _recentChat.add({'user': brief(raw, 160), 'assistant': text.trim()});
+          if (_recentChat.length > 2) _recentChat.removeAt(0);
+          return Reply(text.trim());
+        }
+        return const Reply('我可以帮你记录和找东西。');
+      }
       return _answerWithModel(
         raw,
         const Reply('我可以帮你记录和找东西。想聊更多，可以在设置里选择回答模型。'),
@@ -890,7 +969,7 @@ class Assistant {
         _lookup(raw, words),
         chosen,
         valid,
-        local: local || queryOnly || chosen != null,
+        local: local || queryOnly || chosen != null || cloud.smart,
       );
     }
     if (fields['items'] is List) {

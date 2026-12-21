@@ -753,4 +753,108 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  test(
+    'offline mode suspends both remote speech and system even after configuration',
+    () async {
+      for (final name in ['iat', 'iatConfigured', 'system']) {
+        await db.setOption(name, '1');
+      }
+      await db.setOption('speak', '0');
+      await db.setOption('mode', 'offline');
+      expect(voice.xunfei.selected, isTrue);
+      expect(voice.xunfei.enabled, isFalse);
+      voice.single();
+      await flush();
+      expect(engines.single, isTrue);
+      hearing.complete('名字叫鼠标二');
+      await flush();
+      expect(submitted, ['名字叫鼠标二']);
+      expect(voice.xunfei.used, 0);
+      await db.setOption('mode', 'economy');
+      expect(voice.xunfei.enabled, isTrue);
+      await db.setOption('iat', '0');
+      await db.setOption('mode', 'offline');
+      voice.single();
+      await flush();
+      expect(engines.last, isTrue);
+      hearing.complete('不对，是鼠标三');
+      await flush();
+      expect(submitted.last, '不对，是鼠标三');
+    },
+  );
+
+  testWidgets('switch assistant modes without discarding keys', (tester) async {
+    await tester.runAsync(() => db.setOption('cloud', '1'));
+    final cloud = Cloud(db)..key = 'fixture';
+    await tester.pumpWidget(Xiaoyi(db, cloud));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置'));
+    await tester.pumpAndSettle();
+    for (final choice in [
+      AssistantMode.offline,
+      AssistantMode.smart,
+      AssistantMode.economy,
+    ]) {
+      await tester.ensureVisible(find.text('助手模式'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('助手模式'));
+      await tester.pumpAndSettle();
+      expect(find.text('选择助手模式'), findsOneWidget);
+      final tile = find.text('${choice.label}模式').last;
+      await tester.ensureVisible(tile);
+      await tester.pumpAndSettle();
+      await tester.tap(tile);
+      await settleDatabase(tester);
+      expect(db.mode, choice);
+      expect(cloud.enabled, choice != AssistantMode.offline);
+      expect(cloud.configured, isTrue);
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'voice draft keeps the transcript and lets me confirm, type and undo only the name',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 736);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(Xiaoyi(db, Cloud(db)));
+      await tester.pumpAndSettle();
+      final home = tester.state<HomeState>(find.byType(Home));
+      home.addPhoto('${dir.path}/xy-photo-name.jpg');
+      await tester.pumpAndSettle();
+      speaking.complete(true);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.mic_none_rounded));
+      await tester.pumpAndSettle();
+      hearing.complete('他的名字叫鼠标而');
+      await tester.pumpAndSettle();
+      expect(find.text('语音转写'), findsWidgets);
+      expect(find.text('他的名字叫鼠标而'), findsWidgets);
+      expect(home.assistant.draft!.name, isEmpty);
+      speaking.complete(true);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('确认改名').hitTestable().last);
+      await tester.pumpAndSettle();
+      expect(home.assistant.draft!.name, '鼠标2');
+      expect(home.voice.paused, isTrue);
+      final listens = calls.where((c) => c == 'listen').length;
+      await tester.tap(find.text('纠正名称').hitTestable().last);
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextFormField), '鼠标3');
+      await tester.tap(find.text('只改名称'));
+      await tester.pumpAndSettle();
+      expect(home.assistant.draft!.name, '鼠标3');
+      expect(home.assistant.draft!.place, isEmpty);
+      await tester.tap(find.text('撤销改名').hitTestable().last);
+      await tester.pumpAndSettle();
+      expect(home.assistant.draft!.name, '鼠标2');
+      expect(home.assistant.draft!.photos, hasLength(1));
+      expect(calls.where((c) => c == 'listen'), hasLength(listens));
+      expect(db.library.ordered, isEmpty);
+      expect(tester.takeException(), isNull);
+      await settleDatabase(tester);
+    },
+  );
 }
