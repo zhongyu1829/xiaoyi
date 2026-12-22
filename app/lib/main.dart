@@ -20,6 +20,7 @@ part 'home.dart';
 part 'history.dart';
 part 'results.dart';
 part 'records.dart';
+part 'ledger.dart';
 part 'settings.dart';
 part 'config_import.dart';
 

@@ -913,6 +913,30 @@ void main() {
         expect(await db.conversations.sessions(), hasLength(1));
       });
       expect(db.revision, rev);
+      home.voice.single();
+      await tester.pumpAndSettle();
+      hearing.complete('把它移到厨房');
+      await settleDatabase(tester);
+      expect(db.library.get(id)!.place, '厨房');
+      expect(db.library.ordered, hasLength(1));
+      // History writes run after the memory transaction. Keep advancing the
+      // widget clock while the queued SQLite read waits for those writes.
+      List<ChatEntry>? messages;
+      for (var i = 0; i < 5 && home.busy; i++) {
+        await settleDatabase(tester);
+      }
+      expect(home.busy, isFalse);
+      unawaited(
+        db.conversations.messages(session).then((v) {
+          messages = v;
+        }),
+      );
+      for (var i = 0; i < 5 && messages == null; i++) {
+        await settleDatabase(tester);
+      }
+      expect(messages, hasLength(3));
+      expect(messages!.first.answer, contains('书房'));
+      expect(messages!.last.answer, contains('厨房'));
       home.go(0);
       await tester.pumpAndSettle();
       expect(home.assistant.current, isNull);
@@ -1000,6 +1024,95 @@ void main() {
       expect(cloud.key, isEmpty);
       expect(db.flag('cloud'), isFalse);
       expect(calls, isNot(contains('saveServiceKeys')));
+    },
+  );
+
+  testWidgets(
+    'continuous speech changes one selected item, then records and queries a loan',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 680);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final rows = [
+        for (final place in ['玄关', '书房'])
+          Memory(
+            name: '耳机',
+            raw: '',
+            created: DateTime.now(),
+            item: true,
+            place: place,
+          ),
+      ];
+      await tester.runAsync(() => db.save(rows));
+      await tester.pumpWidget(Xiaoyi(db, Cloud(db)));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byIcon(Icons.mic_none_rounded));
+      await tester.pumpAndSettle();
+      hearing.complete('把耳机移动到床头');
+      await settleDatabase(tester);
+      expect(find.byTooltip('选第2个'), findsOneWidget);
+      speaking.complete(true);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('选第2个'));
+      await settleDatabase(tester);
+      expect(db.library.ordered.where((m) => m.place == '床头'), hasLength(1));
+      expect(db.library.ordered, hasLength(2));
+      await tester.tap(find.text('继续'));
+      await tester.pumpAndSettle();
+      hearing.complete('小李差我五百元');
+      await settleDatabase(tester);
+      expect(db.library.totalLoans.receivable, 50000);
+      speaking.complete(true);
+      await tester.pumpAndSettle();
+      hearing.complete('我借出去多少钱');
+      await settleDatabase(tester);
+      expect(find.textContaining('还没收回 500 元'), findsWidgets);
+      expect(db.library.ordered.where((m) => m.loan != null), hasLength(1));
+      expect(tester.takeException(), isNull);
+      await tester.tap(find.text('结束对话'));
+      speaking.complete(true);
+      await settleDatabase(tester);
+    },
+  );
+
+  testWidgets(
+    'ledger can enter a loan on a narrow screen and expand to edit details',
+    (tester) async {
+      tester.view.physicalSize = const Size(360, 680);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      await tester.pumpWidget(Xiaoyi(db, Cloud(db)));
+      await tester.pumpAndSettle();
+      Future<void> tap(String text) async {
+        await tester.tap(find.text(text));
+        await tester.pumpAndSettle();
+      }
+
+      await tap('记忆');
+      await tap('借还账本');
+      expect(find.text('还没有借还记录'), findsOneWidget);
+      await tap('记一笔');
+      await tester.enterText(find.widgetWithText(TextField, '对方姓名'), '小王');
+      await tester.enterText(find.widgetWithText(TextField, '金额（元）'), '123.45');
+      await tester.pump();
+      await tester.tap(find.text('记下'));
+      await settleDatabase(tester);
+      expect(db.library.totalLoans.receivable, 12345);
+      await tester.tap(find.byType(BackButton));
+      await tester.pumpAndSettle();
+      await tap('记忆');
+      await tap('借还账本');
+      expect(find.text('欠我 123.45 元'), findsOneWidget);
+      await tap('小王');
+      await tap('借出  123.45 元');
+      expect(find.text('借还详情'), findsOneWidget);
+      await tap('补充或更正');
+      await tester.enterText(find.widgetWithText(TextField, '金额（元）'), '123');
+      await tester.pump();
+      await tester.tap(find.text('保存更改'));
+      await settleDatabase(tester);
+      expect(db.library.totalLoans.receivable, 12300);
+      expect(tester.takeException(), isNull);
     },
   );
 }

@@ -96,7 +96,7 @@ class Editor extends StatefulWidget {
   final MemoryStore db;
   final Cloud cloud;
   final Memory? row;
-  final bool local, move;
+  final bool local, move, loan;
   final String? raw;
   final List<String> images;
   final int errors;
@@ -107,6 +107,7 @@ class Editor extends StatefulWidget {
     this.row,
     this.local = false,
     this.move = false,
+    this.loan = false,
     this.raw,
     this.images = const [],
     this.errors = 0,
@@ -119,6 +120,7 @@ class _EditorState extends State<Editor> {
   Memory? get old => widget.row;
   MemoryStore get db => widget.db;
   late final name = TextEditingController(text: old?.name),
+      person = TextEditingController(text: old?.person),
       notes = TextEditingController(text: old?.notes ?? widget.raw),
       alias = TextEditingController(text: old?.aliases),
       location = TextEditingController(text: widget.move ? '' : old?.place),
@@ -138,7 +140,10 @@ class _EditorState extends State<Editor> {
   ];
   late final temporary = {...widget.images};
   late bool local = db.flag('privacy') || (old?.private ?? widget.local),
-      item = old?.item ?? (widget.images.isNotEmpty || widget.raw == null);
+      item =
+          old?.item ??
+          (!widget.loan && (widget.images.isNotEmpty || widget.raw == null));
+  late LoanKind? loan = old?.loan ?? (widget.loan ? LoanKind.lend : null);
   late String parent = widget.move ? '' : old?.parent ?? '';
   late DateTime when =
       old?.occurred ?? eventDay(widget.raw ?? '', DateTime.now());
@@ -146,7 +151,7 @@ class _EditorState extends State<Editor> {
 
   @override
   void dispose() {
-    for (final c in [name, notes, alias, location, holder, money]) {
+    for (final c in [name, person, notes, alias, location, holder, money]) {
       c.dispose();
     }
     for (final file in temporary) {
@@ -211,9 +216,13 @@ class _EditorState extends State<Editor> {
     }
   });
   void save() => _work(() async {
-    final title = name.text.trim(),
+    final who = person.text.trim();
+    final title = loan?.title(who) ?? name.text.trim(),
         body = notes.text.trim(),
         value = money.text.trim();
+    if (loan != null && (who.isEmpty || who.length > 24 || value.isEmpty)) {
+      throw MemoryError('请填写对方姓名（不超过24个字）和借还金额');
+    }
     if (title.isEmpty && body.isEmpty && paths.isEmpty) {
       throw MemoryError('请先添加一张照片或一句描述');
     }
@@ -246,13 +255,21 @@ class _EditorState extends State<Editor> {
     row.notes = body;
     row.aliases = alias.text.trim();
     row.item = item;
+    row.loan = loan;
+    row.person = loan == null ? '' : who;
     row.private = local;
     row.occurred = when;
     row.pending = false;
     row.cents = item || value.isEmpty
         ? null
-        : (double.parse(value) * 100).round();
-    if (!item && old?.cents != null && old?.cents != row.cents) {
+        : int.parse(value.split('.').first) * 100 +
+              (value.contains('.')
+                  ? int.parse(value.split('.').last.padRight(2, '0'))
+                  : 0);
+    if (loan == null &&
+        !item &&
+        old?.cents != null &&
+        old?.cents != row.cents) {
       final original = RegExp(r'\d{1,8}(?:\.\d{1,2})?\s*(?:元|块)');
       if (old!.notes == body) {
         row.notes = body.replaceFirst(original, row.amount);
@@ -368,7 +385,7 @@ class _EditorState extends State<Editor> {
                       icon: const Icon(Icons.photo_library_outlined),
                       label: const Text('相册'),
                     ),
-                    if (!local && paths.isNotEmpty)
+                    if (loan == null && !local && paths.isNotEmpty)
                       TextButton.icon(
                         onPressed: identify,
                         icon: const Icon(Icons.auto_awesome_outlined),
@@ -377,16 +394,47 @@ class _EditorState extends State<Editor> {
                   ],
                 ),
                 if (old == null)
-                  SegmentedButton<bool>(
+                  SegmentedButton<int>(
+                    showSelectedIcon: false,
                     segments: const [
-                      ButtonSegment(value: true, label: Text('物品')),
-                      ButtonSegment(value: false, label: Text('生活记忆')),
+                      ButtonSegment(value: 0, label: Text('物品')),
+                      ButtonSegment(value: 1, label: Text('生活记忆')),
+                      ButtonSegment(value: 2, label: Text('借还')),
                     ],
-                    selected: {item},
-                    onSelectionChanged: (s) => setState(() => item = s.first),
+                    selected: {
+                      item
+                          ? 0
+                          : loan == null
+                          ? 1
+                          : 2,
+                    },
+                    onSelectionChanged: (s) => setState(() {
+                      item = s.first == 0;
+                      loan = s.first == 2 ? loan ?? LoanKind.lend : null;
+                    }),
                   ),
                 space,
-                field(name, item ? '物品名称（可选）' : '标题（可选）'),
+                if (loan == null)
+                  field(name, item ? '物品名称（可选）' : '标题（可选）')
+                else ...[
+                  DropdownButtonFormField<LoanKind>(
+                    value: loan,
+                    isExpanded: true,
+                    decoration: const InputDecoration(labelText: '借还类型'),
+                    items: [
+                      for (final kind in LoanKind.values)
+                        DropdownMenuItem(
+                          value: kind,
+                          child: Text('${kind.label} · ${kind.title("对方")}'),
+                        ),
+                    ],
+                    onChanged: (kind) {
+                      if (kind != null) setState(() => loan = kind);
+                    },
+                  ),
+                  space,
+                  field(person, '对方姓名'),
+                ],
               ] else ...[
                 Text('上次记录在 ${db.library.location(old!)}', style: small),
                 space,
@@ -424,7 +472,11 @@ class _EditorState extends State<Editor> {
                   },
                 ),
                 space,
-                field(money, '金额（元，可选）', decimal: true),
+                field(
+                  money,
+                  loan == null ? '金额（元，可选）' : '金额（元）',
+                  decimal: true,
+                ),
               ],
               if (!move) ...[
                 field(
@@ -543,7 +595,13 @@ class _DetailsState extends State<Details> {
           .toList();
       return Scaffold(
         appBar: AppBar(
-          title: Text(m.item ? '物品详情' : '生活记忆'),
+          title: Text(
+            m.item
+                ? '物品详情'
+                : m.loan == null
+                ? '生活记忆'
+                : '借还详情',
+          ),
           actions: [
             IconButton(
               onPressed: loading ? null : () => remove(m),

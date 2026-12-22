@@ -148,6 +148,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
       return;
     }
     final reply = turn.reply;
+    if (reply.sensitive) return;
     final rows = reply.ids.map(db.library.get).whereType<Memory>().toList();
     if (rows.any(
       (m) =>
@@ -436,6 +437,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     List<String> incoming = const [],
     int errors = 0,
     bool move = false,
+    bool loan = false,
   }) async {
     voice.end();
     final id = await Navigator.of(context).push<String>(
@@ -449,6 +451,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
           errors: errors,
           local: local,
           move: move,
+          loan: loan,
         ),
       ),
     );
@@ -1035,6 +1038,14 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                 style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700),
               ),
               const Spacer(),
+              TextButton.icon(
+                onPressed: () => _openLedger(this),
+                icon: const Icon(
+                  Icons.account_balance_wallet_outlined,
+                  size: 20,
+                ),
+                label: const Text('借还账本'),
+              ),
               IconButton(
                 onPressed: () => edit(),
                 icon: const Icon(Icons.add_rounded),
@@ -1272,14 +1283,26 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                   ),
                 ],
               ),
+            if (latest && r.confirmAction)
+              Wrap(
+                spacing: 10,
+                children: [
+                  FilledButton.tonal(
+                    onPressed: busy ? null : () => _applyAction('确认', turn),
+                    child: const Text('确认'),
+                  ),
+                  TextButton(
+                    onPressed: busy ? null : () => _applyAction('取消', turn),
+                    child: const Text('取消'),
+                  ),
+                ],
+              ),
             if (latest && !r.choose && (r.proposedName != null || r.renamed))
               Wrap(
                 children: [
                   if (r.proposedName != null)
                     TextButton.icon(
-                      onPressed: busy
-                          ? null
-                          : () => _applyNameEdit('确认改名', turn),
+                      onPressed: busy ? null : () => _applyAction('确认改名', turn),
                       icon: const Icon(Icons.check_rounded, size: 17),
                       label: const Text('确认改名'),
                     ),
@@ -1290,14 +1313,12 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
                   ),
                   if (r.proposedName != null)
                     TextButton(
-                      onPressed: busy ? null : () => _applyNameEdit('取消', turn),
+                      onPressed: busy ? null : () => _applyAction('取消', turn),
                       child: const Text('取消'),
                     )
                   else
                     TextButton.icon(
-                      onPressed: busy
-                          ? null
-                          : () => _applyNameEdit('撤销改名', turn),
+                      onPressed: busy ? null : () => _applyAction('撤销改名', turn),
                       icon: const Icon(Icons.undo, size: 17),
                       label: const Text('撤销改名'),
                     ),
@@ -1509,14 +1530,16 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
     );
   }
 
-  void _applyNameEdit(String text, _Turn turn, {String? correctedName}) {
+  void _applyAction(String text, _Turn turn, {String? correctedName}) {
     if (turns.isEmpty ||
         turns.last != turn ||
         db.revision != turn.revision ||
         busy) {
       return;
     }
-    if (turn.reply.ids.isNotEmpty && assistant.focus != turn.reply.ids.first) {
+    if (!turn.reply.confirmAction &&
+        turn.reply.ids.isNotEmpty &&
+        assistant.focus != turn.reply.ids.first) {
       notice('当前物品已改变，请重新选择');
       return;
     }
@@ -1577,7 +1600,7 @@ class HomeState extends State<Home> with WidgetsBindingObserver {
       notice('请填写物品名称');
       return;
     }
-    _applyNameEdit('名字改成$corrected', turn, correctedName: corrected);
+    _applyAction('名字改成$corrected', turn, correctedName: corrected);
   }
 
   Future<void> editDraft(ItemDraft draft) async {

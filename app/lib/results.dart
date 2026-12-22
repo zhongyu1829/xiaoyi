@@ -292,7 +292,9 @@ class _ResultSheet extends StatelessWidget {
                                 gap,
                                 Expanded(
                                   child: Text(
-                                    reply.proposedName != null
+                                    reply.moving
+                                        ? '请选择要移动的物品'
+                                        : reply.proposedName != null
                                         ? '请选择要改名的物品'
                                         : reply.choose
                                         ? '请确认物品'

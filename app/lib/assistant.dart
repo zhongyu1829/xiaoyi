@@ -7,6 +7,8 @@ import 'store.dart';
 
 part 'draft.dart';
 part 'item_edits.dart';
+part 'relocate.dart';
+part 'events.dart';
 part 'photo_lookup.dart';
 
 class Reply {
@@ -18,6 +20,9 @@ class Reply {
   final bool lookup;
   final bool renamed;
   final bool chat;
+  final bool moving;
+  final bool confirmAction;
+  final bool sensitive;
   final String? proposedName;
   bool get itemResult => lookup || photoMatches != null;
   final bool changed, choose, failed, clarify;
@@ -28,6 +33,9 @@ class Reply {
     this.lookup = false,
     this.renamed = false,
     this.chat = false,
+    this.moving = false,
+    this.confirmAction = false,
+    this.sensitive = false,
     this.proposedName,
     this.changed = false,
     this.choose = false,
@@ -64,6 +72,8 @@ String noteTitle(String raw) {
 }
 
 DateTime eventDay(String t, DateTime now) {
+  if (t.contains('后天')) return now.add(const Duration(days: 2));
+  if (t.contains('明天')) return now.add(const Duration(days: 1));
   if (t.contains('前天')) return now.subtract(const Duration(days: 2));
   if (t.contains('昨天')) return now.subtract(const Duration(days: 1));
   final week = RegExp(r'(上周|上星期|这周|本周)([一二三四五六日天])').firstMatch(t);
@@ -97,6 +107,8 @@ class Assistant {
   final _recentChat = <Json>[];
   ({String question, List<String> ids, int revision})? _selection;
   _RenameChoices? _renameChoices;
+  _PendingMove? _pendingMove;
+  _PendingLoan? _pendingLoan;
   ({String id, int revision, _ItemField field, bool canUndoName})? _lastEdit;
   String focus = '';
   ItemDraft? draft;
@@ -105,6 +117,7 @@ class Assistant {
   bool _awaitingPlace = false;
 
   ChatContext contextFor(Reply reply) {
+    if (reply.moving) return const ChatContext();
     if (reply.chat) return const ChatContext(chat: true);
     if (reply.choose && reply.lookup && reply.proposedName == null) {
       return ChatContext(choices: reply.ids);
@@ -129,7 +142,7 @@ class Assistant {
     }
     if (reply.ids.length != 1 ||
         reply.proposedName != null ||
-        pending != null) {
+        pending != null && pending.search == null) {
       return const ChatContext();
     }
     final row = current;
@@ -269,6 +282,8 @@ class Assistant {
   /// Scope temporary photos, follow-up answers and pronouns to one visit.
   Future<void> close() {
     _closed = true;
+    _pendingMove = null;
+    _pendingLoan = null;
     _recentChat.clear();
     _selection = null;
     _renameChoices = null;
@@ -285,6 +300,8 @@ class Assistant {
   }
 
   Reply attach(String photo, {bool localOnly = false, bool append = false}) {
+    _pendingMove = null;
+    _pendingLoan = null;
     _selection = null;
     _renameChoices = null;
     _lastEdit = null;
@@ -300,6 +317,8 @@ class Assistant {
   }
 
   Reply afterEditor(Memory row) {
+    _pendingMove = null;
+    _pendingLoan = null;
     focus = row.id;
     _lastEdit = null;
     _awaitingPlace = row.item && lib.location(row) == '待补位置';
@@ -627,6 +646,7 @@ class Assistant {
     // Chinese search without an external index. Prefer complete phrases to shared bigrams.
     final scores = <String, int>{};
     for (final m in lib.entries.values) {
+      if (m.loan != null) continue;
       final doc = '${m.name} ${m.aliases} ${lib.summary(m)} ${m.raw}'
           .toLowerCase();
       int score = 0;
@@ -751,7 +771,10 @@ class Assistant {
     }
     final m = fallback.ids.isEmpty ? null : lib.get(fallback.ids.single);
     if (!chat && m == null) return fallback;
-    if (m != null && (m.private || lib.ancestors(m).any((p) => p.private))) {
+    if (m != null &&
+        (m.loan != null ||
+            m.private ||
+            lib.ancestors(m).any((p) => p.private))) {
       return fallback;
     }
     final location = m?.item == true;
@@ -864,6 +887,32 @@ class Assistant {
     _selection = null;
     final picking = _renameChoices;
     _renameChoices = null;
+    final moving = _pendingMove;
+    final loan = _pendingLoan;
+    _pendingMove = null;
+    _pendingLoan = null;
+    if (!saveNote) {
+      final event = _eventTurn(raw, local, query, time, loan);
+      if (event != null) return event;
+      if ((!query || !queryOnly && _politeMove.hasMatch(raw)) &&
+          (photo == null || photo.search != null) &&
+          (moving != null ||
+              _moveHint.hasMatch(raw) ||
+              _relocation.hasMatch(raw) ||
+              raw.contains(RegExp('放|收进|搁在')))) {
+        final moved = await _relocate(
+          raw,
+          local,
+          spokenInput,
+          valid,
+          chosen,
+          moving,
+          selection?.revision == store.revision ? selection?.ids : null,
+        );
+        if (moved != null) return moved;
+        if (!valid()) return const Reply('已取消');
+      }
+    }
     if (picking != null &&
         !query &&
         !saveNote &&

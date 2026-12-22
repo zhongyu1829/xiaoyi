@@ -409,4 +409,23 @@ void main() {
       expect((await bot.turn('确认')).text, contains('衣柜'));
     },
   );
+
+  test(
+    'move after finding by image keeps original photos and discards the search file',
+    () async {
+      final original = item('鼠标', place: '床头', photos: [first, second]);
+      await db.save([original]);
+      similarities = {first: .99, second: .68};
+      bot.attach(query.path);
+      expect((await bot.turn('这个东西放在哪里了')).ids, [original.id]);
+      final changed = await bot.turn('把它移到书房', spokenInput: true);
+      expect(changed.changed, isTrue, reason: changed.text);
+      expect(bot.current!.id, original.id);
+      expect(db.library.get(original.id)!.place, '书房');
+      expect(db.library.get(original.id)!.photos, [first, second]);
+      expect(await query.exists(), isFalse);
+      expect(bot.draft, isNull);
+      expect(requests, isEmpty);
+    },
+  );
 }
